@@ -29,6 +29,8 @@ DEFAULT_MAX_SCAN_SECONDS = 60.0
 DEFAULT_EXCLUDED_DIRS: frozenset[str] = frozenset(
     {
         ".git",
+        ".hg",
+        ".svn",
         ".venv",
         "venv",
         "env",
@@ -41,6 +43,16 @@ DEFAULT_EXCLUDED_DIRS: frozenset[str] = frozenset(
         "build",
         "dist",
         "site-packages",
+        ".next",
+        ".nuxt",
+        ".cache",
+        "coverage",
+        "datasets",
+        "weights",
+        "checkpoints",
+        "vendor",
+        "Pods",
+        "target",
     }
 )
 
@@ -144,6 +156,8 @@ class RepositoryScanner:
         warnings: list[str] = []
         total_python_files = 0
         skipped_files = 0
+        discovered_total_files = 0
+        skipped_non_python_files = 0
         total_source_bytes = 0
         limit_exceeded = False
         file_limit_warned = False
@@ -205,7 +219,9 @@ class RepositoryScanner:
             dirnames[:] = kept_dirs
 
             for filename in sorted(filenames):
+                discovered_total_files += 1
                 if not filename.endswith(".py"):
+                    skipped_non_python_files += 1
                     continue
 
                 rel_posix = (
@@ -393,6 +409,8 @@ class RepositoryScanner:
             total_python_files=total_python_files,
             collected_files=len(files),
             skipped_files=skipped_files,
+            discovered_total_files=discovered_total_files,
+            skipped_non_python_files=skipped_non_python_files,
             total_source_bytes=total_source_bytes,
             status=status,
         )

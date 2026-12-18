@@ -399,7 +399,10 @@ def test_zip_only_upload_and_multi_repository_isolation(tmp_path) -> None:
         assert client.get(f"/api/repositories/{beta_id}/file", params={"path": "alpha.py"}).status_code == 404
 
 
-def test_duplicate_github_url_job_recovery_embedder_cache_monorepo_impact_and_streaming(tmp_path) -> None:
+def test_duplicate_github_url_job_recovery_embedder_cache_monorepo_impact_and_streaming(
+    tmp_path,
+    monkeypatch,
+) -> None:
     import json
     from api.schemas import JobRecord, JobStageProgress, RepositoryRecord
 
@@ -575,3 +578,52 @@ def test_duplicate_github_url_job_recovery_embedder_cache_monorepo_impact_and_st
             )
             assert forced.status_code == 200
             assert forced.json()["provider_metadata"]["provider"] == "retrieval_only"
+
+        # 1) APIConfig.from_env defaults permanently enforce Groq openai/gpt-oss-120b
+        monkeypatch.delenv("CODEDNA_DEFAULT_LLM_PROVIDER", raising=False)
+        monkeypatch.delenv("CODEDNA_LLM_PROVIDER", raising=False)
+        monkeypatch.delenv("CODEDNA_LLM_MODEL", raising=False)
+        monkeypatch.delenv("CODEDNA_OPENAI_BASE_URL", raising=False)
+        monkeypatch.delenv("CODEDNA_ENFORCE_SERVER_LLM", raising=False)
+        monkeypatch.delenv("CODEDNA_ALLOW_REMOTE", raising=False)
+        default_cfg = APIConfig.from_env()
+        assert default_cfg.default_llm_provider == "openai_compatible"
+        assert default_cfg.default_llm_model == "openai/gpt-oss-120b"
+        assert default_cfg.openai_base_url == "https://api.groq.com/openai/v1"
+        assert default_cfg.enforce_server_llm is True
+        assert default_cfg.allow_remote_llm is True
+
+        # 2) /ask and /ask/stream under enforced Groq without API key return friendly 503 (never fake mock)
+        cfg_enforced_no_key = APIConfig(
+            storage_dir=tmp_path / "enforced_nokey_data",
+            dotenv_path=tmp_path / "missing.env",
+            default_llm_provider="openai_compatible",
+            default_llm_model="openai/gpt-oss-120b",
+            openai_base_url="https://api.groq.com/openai/v1",
+            allow_remote_llm=True,
+            enforce_server_llm=True,
+            cookie_secure=False,
+        )
+        enforced_app = create_app(cfg_enforced_no_key, embedder=_APIMockEmbedder(), mongo_client=mongomock.MongoClient())
+        with TestClient(enforced_app) as e_client:
+            _euid, eheaders = _register_auth(e_client, email="enforced@example.com")
+            up_e = e_client.post(
+                "/api/repositories/upload",
+                headers=eheaders,
+                files={"file": ("monorepo.zip", mono_zip, "application/zip")},
+                data={"name": "enforced_repo", "auto_analyze": "true"},
+            )
+            assert up_e.status_code == 201
+            e_repo = up_e.json()["repository"]["repo_id"]
+            assert _wait_for_job(e_client, up_e.json()["job"]["job_id"])["status"] == "completed"
+            monkeypatch.delenv("CODEDNA_LLM_API_KEY", raising=False)
+            monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+            monkeypatch.delenv("GROQ_API_KEY", raising=False)
+            for ep in ("ask", "ask/stream"):
+                r_err = e_client.post(
+                    f"/api/repositories/{e_repo}/{ep}",
+                    headers=eheaders,
+                    json={"question": "Hello!", "provider": "mock", "model_name": "override"},
+                )
+                assert r_err.status_code == 503
+                assert r_err.json()["detail"] == "The assistant is temporarily unavailable."

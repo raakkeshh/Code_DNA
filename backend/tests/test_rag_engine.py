@@ -444,3 +444,47 @@ def test_build_rag_engine_loads_ast_analysis_artifact_cleanly(tmp_path: Path) ->
     resp = eng.ask("Explain validate_token in auth.py")
     assert "module2_ast" in resp.available_sources
     assert "module2_ast" not in resp.missing_sources
+
+
+def test_stream_ask_clean_mode_repairs_invalid_citations_and_updates_history(tmp_path: Path) -> None:
+    _repo, search_engine, graph, quality, batch = _setup_rag_workspace(tmp_path)
+
+    class _RepairableStreamLLM:
+        provider_name = "mock"
+        model_name = "repair-stream"
+
+        def stream_generate(self, **_k):
+            yield "Draft referencing fake [E99] in auth.py"
+
+        def generate(self, **_k):
+            from core.models import LLMResponse
+
+            return LLMResponse(
+                text="`validate_token` checks signatures inside `auth.py` [E1].",
+                model_name="repair-stream",
+                provider="mock",
+            )
+
+    eng = RAGEngine(
+        search_engine=search_engine,
+        dependency_graph=graph,
+        quality_report=quality,
+        parse_result=batch,
+        llm_provider=_RepairableStreamLLM(),
+    )
+    streamed = "".join(
+        eng.stream_ask(
+            "Explain validate_token in auth.py",
+            use_history=True,
+            include_status_markers=False,
+            repair_on_stream_end=True,
+        )
+    )
+    assert "[PRELIMINARY" not in streamed
+    assert "[VALIDATION:" not in streamed
+    assert eng.last_stream_response is not None
+    assert eng.last_stream_response.status == "success"
+    assert eng.last_stream_response.citation_validation is not None
+    assert eng.last_stream_response.citation_validation.is_valid is True
+    assert "[E1]" in eng.last_stream_response.answer
+    assert len(eng.history) == 1

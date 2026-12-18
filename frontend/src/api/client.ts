@@ -88,11 +88,7 @@ export function setStoredApiToken(token: string): void {
   }
 }
 
-async function apiFetch<T>(
-  path: string,
-  init?: RequestInit,
-  options?: { skipUnauthorizedHook?: boolean },
-): Promise<T> {
+function buildRequestHeaders(init?: RequestInit): Headers {
   const headers = new Headers(init?.headers || {});
   const token = getStoredApiToken();
   if (token) {
@@ -108,6 +104,15 @@ async function apiFetch<T>(
   if (!(init?.body instanceof FormData) && !headers.has('Content-Type') && init?.body) {
     headers.set('Content-Type', 'application/json');
   }
+  return headers;
+}
+
+async function apiFetch<T>(
+  path: string,
+  init?: RequestInit,
+  options?: { skipUnauthorizedHook?: boolean },
+): Promise<T> {
+  const headers = buildRequestHeaders(init);
 
   const response = await fetch(`${API_BASE_URL}${path}`, {
     ...init,
@@ -349,4 +354,103 @@ export const apiClient = {
         signal,
       },
     ),
+
+  streamAskAssistant: async (
+    repoId: string,
+    payload: {
+      question: string;
+      top_k?: number;
+      search_mode?: 'hybrid' | 'semantic' | 'lexical';
+      exclude_tests?: boolean;
+      use_history?: boolean;
+    },
+    options?: {
+      signal?: AbortSignal;
+      onChunk?: (chunk: string) => void;
+    },
+  ): Promise<RAGResponse> => {
+    const init: RequestInit = {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal: options?.signal,
+    };
+    const headers = buildRequestHeaders(init);
+    const response = await fetch(
+      `${API_BASE_URL}/repositories/${encodeURIComponent(repoId)}/ask/stream`,
+      {
+        ...init,
+        credentials: 'include',
+        headers,
+      },
+    );
+
+    if (!response.ok) {
+      if (response.status === 401) {
+        clearCsrfToken();
+        onUnauthorizedHandler?.();
+      }
+      let detail = `Request failed (HTTP ${response.status})`;
+      try {
+        const errPayload = await response.json();
+        if (errPayload && typeof errPayload.detail === 'string') {
+          detail = errPayload.detail;
+        }
+      } catch {
+        // ignore JSON parse failure
+      }
+      throw new ApiError(detail, response.status);
+    }
+
+    if (!response.body) {
+      return apiClient.askAssistant(repoId, payload, options?.signal);
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalResponse: RAGResponse | null = null;
+
+    const processLine = (line: string) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      try {
+        const evt = JSON.parse(trimmed) as {
+          type?: string;
+          content?: string;
+          response?: RAGResponse;
+          answer?: string;
+          status?: string;
+        };
+        if (evt.type === 'chunk' && typeof evt.content === 'string') {
+          options?.onChunk?.(evt.content);
+        } else if (evt.type === 'final' && evt.response) {
+          finalResponse = evt.response;
+        } else if (typeof evt.answer === 'string' && typeof evt.status === 'string') {
+          finalResponse = evt as unknown as RAGResponse;
+        }
+      } catch {
+        // Ignore malformed NDJSON line fragments
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        processLine(line);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      processLine(buffer);
+    }
+
+    if (!finalResponse) {
+      throw new ApiError('The assistant is temporarily unavailable.', 503);
+    }
+    return finalResponse;
+  },
 };

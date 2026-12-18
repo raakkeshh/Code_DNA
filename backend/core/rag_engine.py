@@ -14,10 +14,13 @@ Workflow:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 import re
 import time
 from typing import Iterator
+
+logger = logging.getLogger(__name__)
 
 from core.context_builder import ContextBuilder, SnapshotMismatchError
 from core.graph_builder import DependencyGraph
@@ -43,8 +46,7 @@ from core.response_validator import ResponseValidator
 from core.semantic_search import SemanticSearchEngine
 
 INSUFFICIENT_EVIDENCE_MESSAGE = (
-    "CodeDNA could not find sufficient evidence in the indexed repository to answer "
-    "this question reliably."
+    "There is not enough repository evidence to answer this reliably."
 )
 
 _GREETING_RE = re.compile(
@@ -317,6 +319,7 @@ class RAGEngine:
             warnings.extend(llm_resp.warnings)
         except LLMProviderError as exc:
             gen_ms = round((time.perf_counter() - gen_start) * 1000.0, 2)
+            logger.warning("LLM generation failed; falling back to evidence summary: %s", exc)
             fallback_citations = [
                 EvidenceCitation(
                     evidence_id=item.evidence_id,
@@ -454,15 +457,19 @@ class RAGEngine:
         question: str,
         *,
         retrieval_only: bool = False,
+        use_history: bool = False,
         top_k: int | None = None,
         search_mode: str | None = None,
         exclude_tests: bool | None = None,
+        include_status_markers: bool = True,
+        repair_on_stream_end: bool = False,
     ) -> Iterator[str]:
         """Stream LLM answer tokens safely with sufficiency checks and final validation.
 
-        Emits a clear preliminary marker before streaming unverified LLM tokens, buffers
-        the complete output, runs ``ResponseValidator.validate()``, stores the final
-        ``RAGResponse`` in ``self.last_stream_response``, and yields a final validation trailer.
+        When ``include_status_markers`` is True (CLI/internal default), emits
+        preliminary and validation markers around the streamed body. Web clients pass
+        ``include_status_markers=False`` and ``repair_on_stream_end=True`` so only
+        clean Markdown tokens stream to the UI before the validated final response.
         """
         ret_start = time.perf_counter()
         self.last_stream_response = None
@@ -622,9 +629,11 @@ class RAGEngine:
             question=qa.original_question,
             query_analysis=qa,
             built_context=built_ctx,
+            history=self.history if use_history else None,
         )
 
-        yield "[PRELIMINARY - UNVERIFIED STREAM START]\n"
+        if include_status_markers:
+            yield "[PRELIMINARY - UNVERIFIED STREAM START]\n"
         gen_start = time.perf_counter()
         chunks: list[str] = []
         try:
@@ -638,6 +647,7 @@ class RAGEngine:
                 yield chunk
         except LLMProviderError as exc:
             gen_ms = round((time.perf_counter() - gen_start) * 1000.0, 2)
+            logger.warning("Streaming LLM generation failed; falling back to evidence summary: %s", exc)
             fallback = self._format_retrieval_only_answer(qa, built_ctx)
             fallback_citations = [
                 EvidenceCitation(
@@ -678,12 +688,49 @@ class RAGEngine:
                 warnings=list(dict.fromkeys(warnings)),
                 limitations=list(dict.fromkeys(limitations)),
             )
-            yield f"\n\n[STREAM ERROR: {exc} — Evidence-only fallback]\n{fallback}"
+            if include_status_markers:
+                yield f"\n\n[STREAM ERROR: {exc} — Evidence-only fallback]\n{fallback}"
+            else:
+                yield fallback
             return
 
-        gen_ms = round((time.perf_counter() - gen_start) * 1000.0, 2)
         streamed_text = "".join(chunks)
         validation = self.response_validator.validate(streamed_text, built_ctx)
+        final_answer = streamed_text
+
+        if repair_on_stream_end:
+            repair_attempts = 0
+            while not validation.is_valid and repair_attempts < self.rag_config.max_repair_attempts:
+                repair_attempts += 1
+                valid_ids = ", ".join(item.evidence_id for item in built_ctx.evidence_items)
+                repair_prompt = (
+                    f"{user_prompt}\n\n"
+                    f"<CITATION_REPAIR_NOTICE>\n"
+                    f"Your previous draft cited invalid IDs ({validation.invalid_evidence_ids}) or "
+                    f"unretrieved files ({validation.uncited_file_mentions}). "
+                    f"Rewrite strictly using ONLY these valid evidence IDs: [{valid_ids}].\n"
+                    f"</CITATION_REPAIR_NOTICE>"
+                )
+                try:
+                    repaired_resp = self.llm_provider.generate(
+                        system_prompt=sys_prompt,
+                        user_prompt=repair_prompt,
+                        temperature=0.0,
+                        max_tokens=self.llm_config.max_tokens,
+                    )
+                    candidate_val = self.response_validator.validate(
+                        repaired_resp.text, built_ctx, was_repaired=True
+                    )
+                    if candidate_val.is_valid or len(candidate_val.invalid_evidence_ids) < len(
+                        validation.invalid_evidence_ids
+                    ):
+                        final_answer = repaired_resp.text
+                        validation = candidate_val
+                except LLMProviderError as exc:
+                    warnings.append(f"Citation repair attempt failed: {exc}")
+                    break
+
+        gen_ms = round((time.perf_counter() - gen_start) * 1000.0, 2)
         if not validation.is_valid:
             warnings.append(
                 "Streamed response failed final citation validation; marked status='unverified'."
@@ -694,12 +741,12 @@ class RAGEngine:
         else:
             status = "success"
 
-        self.last_stream_response = RAGResponse(
+        final_response = RAGResponse(
             status=status,
             question=qa.original_question,
             detected_intent=qa.intent,
             query_analysis=qa,
-            answer=streamed_text,
+            answer=final_answer,
             citations=validation.valid_citations,
             relevant_files=relevant_files,
             relevant_symbols=relevant_symbols,
@@ -716,20 +763,32 @@ class RAGEngine:
             warnings=list(dict.fromkeys(warnings)),
             limitations=list(dict.fromkeys(limitations)),
         )
-        trailer_issues: list[str] = []
-        if validation.invalid_evidence_ids:
-            trailer_issues.append(f"invalid_ids={validation.invalid_evidence_ids}")
-        if validation.uncited_file_mentions:
-            trailer_issues.append(f"uncited_files={validation.uncited_file_mentions}")
-        if validation.invalid_line_references:
-            trailer_issues.append(f"invalid_lines={validation.invalid_line_references}")
-        if validation.mismatched_symbols:
-            trailer_issues.append(f"mismatched_symbols={validation.mismatched_symbols}")
-        issue_text = f" | {'; '.join(trailer_issues)}" if trailer_issues else ""
-        yield (
-            f"\n\n[VALIDATION: {validation.status} | citations={len(validation.valid_citations)} | "
-            f"is_valid={validation.is_valid}{issue_text}]"
-        )
+        if use_history and validation.is_valid:
+            self.history.append(
+                {
+                    "snapshot_id": built_ctx.snapshot_id,
+                    "question": qa.original_question,
+                    "answer": final_answer,
+                }
+            )
+            if len(self.history) > self.rag_config.max_history_turns:
+                self.history = self.history[-self.rag_config.max_history_turns :]
+        self.last_stream_response = final_response
+        if include_status_markers:
+            trailer_issues: list[str] = []
+            if validation.invalid_evidence_ids:
+                trailer_issues.append(f"invalid_ids={validation.invalid_evidence_ids}")
+            if validation.uncited_file_mentions:
+                trailer_issues.append(f"uncited_files={validation.uncited_file_mentions}")
+            if validation.invalid_line_references:
+                trailer_issues.append(f"invalid_lines={validation.invalid_line_references}")
+            if validation.mismatched_symbols:
+                trailer_issues.append(f"mismatched_symbols={validation.mismatched_symbols}")
+            issue_text = f" | {'; '.join(trailer_issues)}" if trailer_issues else ""
+            yield (
+                f"\n\n[VALIDATION: {validation.status} | citations={len(validation.valid_citations)} | "
+                f"is_valid={validation.is_valid}{issue_text}]"
+            )
 
     def _collect_known_entities(self) -> tuple[set[str], set[str]]:
         files: set[str] = set()
@@ -860,14 +919,14 @@ class RAGEngine:
         built_ctx: BuiltContext,
     ) -> str:
         lines = [
-            f"### Retrieval-Only Evidence Summary (Intent: {qa.intent})",
-            f"Repository: `{built_ctx.repository_name or 'workspace'}` (Snapshot: `{built_ctx.snapshot_id or 'unknown'}`)",
+            "### Retrieval-Only Evidence Summary",
+            "The language model is currently unavailable or disabled, so here are the most relevant sections found in the repository:",
             "",
         ]
         for item in built_ctx.evidence_items:
             facts = f" — {' '.join(item.summary_facts)}" if item.summary_facts else ""
             lines.append(
-                f"- **[{item.evidence_id}]** `{item.qualified_name}` (`{item.file_path}:L{item.start_line}-L{item.end_line}`, {item.source_module}){facts}"
+                f"- **[{item.evidence_id}]** `{item.qualified_name}` (`{item.file_path}:L{item.start_line}-L{item.end_line}`){facts}"
             )
         return "\n".join(lines)
 

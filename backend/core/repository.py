@@ -21,6 +21,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from typing import Iterator
 from urllib.parse import unquote, urlsplit
 
@@ -187,9 +188,15 @@ def build_sanitized_git_env() -> dict[str, str]:
     return env
 
 
-def build_clone_command(git_exe: str, clone_url: str, target_dir: Path) -> list[str]:
+def build_clone_command(
+    git_exe: str,
+    clone_url: str,
+    target_dir: Path,
+    *,
+    python_sparse: bool = False,
+) -> list[str]:
     """Build a hardened ``git clone`` argument list (never uses a shell string)."""
-    return [
+    cmd = [
         git_exe,
         "-c",
         f"core.hooksPath={os.devnull}",
@@ -208,10 +215,12 @@ def build_clone_command(git_exe: str, clone_url: str, target_dir: Path) -> list[
         "1",
         "--no-recurse-submodules",
         "--single-branch",
-        "--",
-        clone_url,
-        str(target_dir),
+        "--no-tags",
     ]
+    if python_sparse:
+        cmd.extend(["--filter=blob:none", "--no-checkout"])
+    cmd.extend(["--", clone_url, str(target_dir)])
+    return cmd
 
 
 def _handle_remove_readonly(func, path: str, _exc_info) -> None:
@@ -310,6 +319,7 @@ class RepositoryManager:
         self,
         clone_timeout_seconds: int = DEFAULT_CLONE_TIMEOUT_SECONDS,
         max_clone_disk_bytes: int = DEFAULT_MAX_CLONE_DISK_BYTES,
+        python_only_sparse: bool = True,
     ) -> None:
         if clone_timeout_seconds <= 0:
             raise ValueError("clone_timeout_seconds must be a positive integer.")
@@ -318,6 +328,7 @@ class RepositoryManager:
 
         self.clone_timeout_seconds = clone_timeout_seconds
         self.max_clone_disk_bytes = max_clone_disk_bytes
+        self.python_only_sparse = python_only_sparse
 
     def clone_repository(
         self,
@@ -329,7 +340,22 @@ class RepositoryManager:
         git_exe = verify_git_available()
 
         target_dir = destination_dir / validated.name
-        command = build_clone_command(git_exe, validated.clone_url, target_dir)
+        git_env = build_sanitized_git_env()
+        started = time.monotonic()
+
+        def _remaining_timeout() -> float:
+            rem = self.clone_timeout_seconds - (time.monotonic() - started)
+            if rem <= 0:
+                raise subprocess.TimeoutExpired(cmd=["git", "clone"], timeout=self.clone_timeout_seconds)
+            return rem
+
+        use_sparse = self.python_only_sparse
+        command = build_clone_command(
+            git_exe,
+            validated.clone_url,
+            target_dir,
+            python_sparse=use_sparse,
+        )
 
         try:
             completed = subprocess.run(
@@ -337,9 +363,61 @@ class RepositoryManager:
                 capture_output=True,
                 text=True,
                 shell=False,
-                timeout=self.clone_timeout_seconds,
-                env=build_sanitized_git_env(),
+                timeout=_remaining_timeout(),
+                env=git_env,
             )
+            # Graceful fallback if remote Git server rejects partial clone (--filter=blob:none).
+            if (
+                completed.returncode != 0
+                and use_sparse
+                and any(
+                    hint in completed.stderr.lower()
+                    for hint in ("filter", "partial clone", "does not support", "filtering")
+                )
+            ):
+                remove_directory_force(target_dir)
+                use_sparse = False
+                command = build_clone_command(
+                    git_exe,
+                    validated.clone_url,
+                    target_dir,
+                    python_sparse=False,
+                )
+                completed = subprocess.run(
+                    command,
+                    capture_output=True,
+                    text=True,
+                    shell=False,
+                    timeout=_remaining_timeout(),
+                    env=git_env,
+                )
+
+            if completed.returncode != 0:
+                remove_directory_force(target_dir)
+                raise RepositoryCloneError(
+                    _classify_git_clone_error(completed.stderr, completed.returncode)
+                )
+
+            # Check out only Python files when partial clone created a real Git working tree.
+            if use_sparse and (target_dir / ".git" / "HEAD").is_file():
+                for subcmd in (
+                    [git_exe, "-C", str(target_dir), "sparse-checkout", "init", "--no-cone"],
+                    [git_exe, "-C", str(target_dir), "sparse-checkout", "set", "/**/*.py", "/*.py"],
+                    [git_exe, "-C", str(target_dir), "checkout", "HEAD"],
+                ):
+                    step_proc = subprocess.run(
+                        subcmd,
+                        capture_output=True,
+                        text=True,
+                        shell=False,
+                        timeout=_remaining_timeout(),
+                        env=git_env,
+                    )
+                    if step_proc.returncode != 0:
+                        remove_directory_force(target_dir)
+                        raise RepositoryCloneError(
+                            _classify_git_clone_error(step_proc.stderr, step_proc.returncode)
+                        )
         except subprocess.TimeoutExpired as exc:
             remove_directory_force(target_dir)
             raise RepositoryCloneError(
@@ -348,12 +426,6 @@ class RepositoryManager:
         except OSError as exc:
             remove_directory_force(target_dir)
             raise RepositoryCloneError(f"Failed to launch Git clone: {exc}") from exc
-
-        if completed.returncode != 0:
-            remove_directory_force(target_dir)
-            raise RepositoryCloneError(
-                _classify_git_clone_error(completed.stderr, completed.returncode)
-            )
 
         disk_bytes = _compute_directory_size_bytes(target_dir)
         if disk_bytes > self.max_clone_disk_bytes:
@@ -371,6 +443,7 @@ class RepositoryManager:
             commit_sha=commit_sha,
             branch=branch,
             ingested_at=datetime.now(timezone.utc).isoformat(),
+            cloned_disk_bytes=disk_bytes,
         )
         return target_dir, repo_info
 

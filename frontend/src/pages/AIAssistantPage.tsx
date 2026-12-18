@@ -11,7 +11,7 @@ import {
   Send,
   Square,
 } from 'lucide-react';
-import { apiClient } from '../api/client';
+import { ApiError, apiClient } from '../api/client';
 import { MarkdownAnswer } from '../components/MarkdownAnswer';
 import { EmptyRepoState, ErrorState } from '../components/StateViews';
 import { useWorkspace } from '../context/WorkspaceContext';
@@ -24,6 +24,23 @@ const SUGGESTED_QUESTIONS = [
   'Where should I start reading to understand the main workflow?',
 ];
 
+function formatFriendlyAssistantError(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.status === 429) {
+      return 'Too many requests right now. Please wait a moment and try again.';
+    }
+    if (err.status >= 500 || err.status === 403) {
+      return 'The assistant is temporarily unavailable.';
+    }
+    const clean = err.message.trim();
+    if (clean && !clean.startsWith('Request failed (HTTP')) {
+      return clean;
+    }
+    return 'Unable to connect to the assistant. Please try again.';
+  }
+  return 'Unable to connect to the assistant. Please try again.';
+}
+
 export function AIAssistantPage() {
   const { activeRepoId, activeRepo, getChatCache, saveChatCache, clearChatCacheForRepo } =
     useWorkspace();
@@ -32,6 +49,8 @@ export function AIAssistantPage() {
 
   const [question, setQuestion] = useState('');
   const [asking, setAsking] = useState(false);
+  const [streamingQuestion, setStreamingQuestion] = useState('');
+  const [streamingAnswer, setStreamingAnswer] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [lastSubmitted, setLastSubmitted] = useState('');
   const [history, setHistory] = useState<RAGResponse[]>([]);
@@ -169,20 +188,29 @@ export function AIAssistantPage() {
     abortRef.current = controller;
 
     setAsking(true);
+    setStreamingQuestion(trimmed);
+    setStreamingAnswer('');
     setError(null);
     setLastSubmitted(trimmed);
 
     try {
       const sMode = activeRepo.stats?.search_mode;
       const isLexical = sMode === 'lexical_only' || sMode === 'lexical_fallback';
-      const res = await apiClient.askAssistant(
+      const res = await apiClient.streamAskAssistant(
         reqRepoId,
         {
           question: trimmed,
           search_mode: isLexical ? 'lexical' : 'hybrid',
           use_history: true,
         },
-        controller.signal,
+        {
+          signal: controller.signal,
+          onChunk: (chunk) => {
+            if (mountedRef.current && activeScopeRef.current === reqScope) {
+              setStreamingAnswer((prev) => prev + chunk);
+            }
+          },
+        },
       );
       const existing = getChatCache(reqRepoId, reqSnap);
       const nextHistory = [...(existing ? existing.history : latestStateRef.current.history), res];
@@ -200,12 +228,14 @@ export function AIAssistantPage() {
       if (mountedRef.current && activeScopeRef.current === reqScope) {
         setHistory(nextHistory);
         setQuestion('');
+        setStreamingQuestion('');
+        setStreamingAnswer('');
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
       }
-      const message = err instanceof Error ? err.message : 'Unable to reach Ask CodeDNA right now.';
+      const message = formatFriendlyAssistantError(err);
       const existing = getChatCache(reqRepoId, reqSnap);
       saveChatCache({
         repoId: reqRepoId,
@@ -219,6 +249,8 @@ export function AIAssistantPage() {
       });
       if (mountedRef.current && activeScopeRef.current === reqScope) {
         setError(message);
+        setStreamingQuestion('');
+        setStreamingAnswer('');
       }
     } finally {
       if (abortRef.current === controller) {
@@ -234,6 +266,8 @@ export function AIAssistantPage() {
     abortRef.current?.abort();
     abortRef.current = null;
     setAsking(false);
+    setStreamingQuestion('');
+    setStreamingAnswer('');
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -434,9 +468,30 @@ export function AIAssistantPage() {
       )}
 
       {asking && (
-        <div className="flex items-center gap-2 rounded-lg border border-border bg-surface px-4 py-3 text-sm text-muted">
-          <Loader2 className="h-4 w-4 animate-spin text-accent" />
-          <span>Analyzing repository context...</span>
+        <div className="space-y-3">
+          {streamingQuestion && (
+            <div className="flex justify-end">
+              <div className="max-w-[85%] rounded-lg bg-ink px-4 py-2.5 text-sm text-white">
+                {streamingQuestion}
+              </div>
+            </div>
+          )}
+          <div className="rounded-lg border border-border bg-surface p-5 space-y-3">
+            {streamingAnswer ? (
+              <MarkdownAnswer content={streamingAnswer} />
+            ) : (
+              <div className="flex items-center gap-2 text-sm text-muted">
+                <Loader2 className="h-4 w-4 animate-spin text-accent" />
+                <span>Analyzing repository context...</span>
+              </div>
+            )}
+            {streamingAnswer && (
+              <div className="flex items-center gap-1.5 text-xs text-muted">
+                <Loader2 className="h-3 w-3 animate-spin text-accent" />
+                <span>Generating response...</span>
+              </div>
+            )}
+          </div>
         </div>
       )}
 

@@ -192,3 +192,50 @@ def test_extract_git_metadata_from_local_git_repo(tmp_path: Path) -> None:
 
     remove_directory_force(repo)
     assert not repo.exists()
+
+
+def test_sparse_python_clone_flags_and_partial_clone_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cmd_plain = build_clone_command("git", "https://github.com/octocat/repo.git", Path("C:/tmp/repo"))
+    assert "--no-tags" in cmd_plain
+    assert "--filter=blob:none" not in cmd_plain
+
+    cmd_sparse = build_clone_command(
+        "git",
+        "https://github.com/octocat/repo.git",
+        Path("C:/tmp/repo"),
+        python_sparse=True,
+    )
+    assert "--no-tags" in cmd_sparse
+    assert "--filter=blob:none" in cmd_sparse
+    assert "--no-checkout" in cmd_sparse
+
+    monkeypatch.setattr("core.repository.verify_git_available", lambda: "git")
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(list(cmd))
+        if "--filter=blob:none" in cmd:
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=128,
+                stdout="",
+                stderr="fatal: remote does not support filtering",
+            )
+        target = Path(cmd[-1])
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "app.py").write_text("x = 1\n", encoding="utf-8")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr("core.repository.extract_git_metadata", lambda _p: ("sha123", "main"))
+
+    manager = RepositoryManager(python_only_sparse=True)
+    cloned_dir, info = manager.clone_repository("https://github.com/octocat/Hello-World", tmp_path)
+    assert (cloned_dir / "app.py").exists()
+    assert info.commit_sha == "sha123"
+    assert len(calls) == 2
+    assert "--filter=blob:none" in calls[0]
+    assert "--filter=blob:none" not in calls[1]

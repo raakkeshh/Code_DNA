@@ -47,11 +47,11 @@ services:
       - key: CODEDNA_STALE_JOB_SECONDS
         value: "300"
       - key: CODEDNA_DEFAULT_LLM_PROVIDER
-        value: retrieval_only
+        value: openai_compatible
       - key: CODEDNA_ENFORCE_SERVER_LLM
         value: "true"
       - key: CODEDNA_ALLOW_REMOTE
-        value: "false"
+        value: "true"
       - key: CODEDNA_OPENAI_BASE_URL
         value: https://api.groq.com/openai/v1
       - key: CODEDNA_LLM_MODEL

@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 import gc
 import json
+import logging
+import os
 from pathlib import Path
+import re
+import sys
 import threading
 import time
+from typing import Iterator
 import uuid
 
 from fastapi import HTTPException, status
@@ -23,6 +29,62 @@ from core.quality_analyzer import QualityAnalyzer
 from core.repository import RepositoryManager
 from core.scanner import RepositoryScanner
 from core.semantic_search import SemanticSearchEngine
+
+
+logger = logging.getLogger(__name__)
+_SECRET_RE = re.compile(r"(https?://)([^/@\s]+@)", re.IGNORECASE)
+
+
+def _sanitize_error_text(text: str) -> str:
+    return _SECRET_RE.sub(r"\1[redacted]@", (text or "").strip())
+
+
+def _get_process_rss_mb() -> float:
+    """Return current process RSS memory in MiB on Linux/Container or Windows."""
+    try:
+        statm = Path("/proc/self/statm")
+        if statm.is_file():
+            parts = statm.read_text(encoding="utf-8").split()
+            if len(parts) >= 2:
+                pages = int(parts[1])
+                page_size = os.sysconf("SC_PAGE_SIZE")
+                return round((pages * page_size) / (1024.0 * 1024.0), 2)
+    except Exception:
+        pass
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        psapi = ctypes.WinDLL("psapi")
+        k32 = ctypes.WinDLL("kernel32")
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        psapi.GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_PROCESS_MEMORY_COUNTERS),
+            wintypes.DWORD,
+        ]
+        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+        pmc = _PROCESS_MEMORY_COUNTERS()
+        pmc.cb = ctypes.sizeof(pmc)
+        if psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+            return round(pmc.WorkingSetSize / (1024.0 * 1024.0), 2)
+    except Exception:
+        pass
+    return -1.0
 
 
 class AnalysisJobTimeoutError(RuntimeError):
@@ -168,6 +230,38 @@ class AnalysisJobManager:
         )
         self.store.save_job(job, owner_id)
 
+    @contextmanager
+    def _heartbeat_during_step(
+        self,
+        job: JobRecord,
+        owner_id: str,
+        cancel_event: threading.Event,
+        *,
+        interval_seconds: float = 15.0,
+    ) -> Iterator[None]:
+        """Keep ``heartbeat_at`` fresh during blocking Git subprocesses."""
+        stop_ev = threading.Event()
+
+        def _beat() -> None:
+            while not stop_ev.wait(interval_seconds):
+                if cancel_event.is_set():
+                    break
+                try:
+                    now = utc_now_iso()
+                    job.heartbeat_at = now
+                    job.updated_at = now
+                    self.store.save_job(job, owner_id)
+                except Exception:
+                    break
+
+        th = threading.Thread(target=_beat, daemon=True, name=f"heartbeat-{job.job_id[:8]}")
+        th.start()
+        try:
+            yield
+        finally:
+            stop_ev.set()
+            th.join(timeout=1.0)
+
     def _check_guards(self, started_mono: float, cancel_event: threading.Event, owner_id: str, repo_id: str) -> None:
         if cancel_event.is_set():
             raise AnalysisJobCancelledError("Analysis cancelled due to project deletion.")
@@ -202,27 +296,79 @@ class AnalysisJobManager:
         warnings: list[str] = []
 
         try:
+            clone_timeout_s = min(120, max(15, self.config.job_timeout_seconds // 2))
             scanner = RepositoryScanner(
                 max_file_size_bytes=self.config.max_file_bytes,
                 max_files=self.config.max_extract_files,
                 max_total_bytes=self.config.max_extract_bytes,
             )
             repo_manager = RepositoryManager(
-                clone_timeout_seconds=min(120, max(15, self.config.job_timeout_seconds // 2))
+                clone_timeout_seconds=clone_timeout_s,
+                python_only_sparse=True,
             )
 
             repo_info: RepositoryInfo
             scan_result: ScanResult
 
             # Stage 1 & 2: Cloning / Source preparation + Scanning
+            rss_start = _get_process_rss_mb()
+            logger.info(
+                "Analysis started: job_id=%s repo_id=%s source_type=%s retrieval_mode=%s rss_mb=%.2f",
+                job_id,
+                repo_id,
+                rec.source_type,
+                self.config.retrieval_mode,
+                rss_start,
+            )
+
             if rec.source_type == "github":
                 self._update_stage(job, owner_id, "cloning", 12, f"Shallow-cloning {rec.url} safely...")
                 self._check_guards(started_mono, cancel_event, owner_id, repo_id)
-                with repo_manager.temporary_clone(rec.url) as (clone_dir, cloned_info):
-                    self._update_stage(job, owner_id, "scanning", 26, "Recursively scanning Python files...")
-                    self._check_guards(started_mono, cancel_event, owner_id, repo_id)
-                    scan_result = scanner.scan_directory(clone_dir)
-                    repo_info = cloned_info
+                clone_t0 = time.perf_counter()
+                rss_clone_before = _get_process_rss_mb()
+                logger.info(
+                    "Clone started: job_id=%s repo_id=%s url=%s timeout_s=%d rss_mb=%.2f",
+                    job_id,
+                    repo_id,
+                    _sanitize_error_text(rec.url or ""),
+                    clone_timeout_s,
+                    rss_clone_before,
+                )
+                with self._heartbeat_during_step(job, owner_id, cancel_event):
+                    with repo_manager.temporary_clone(rec.url) as (clone_dir, cloned_info):
+                        clone_dur = round(time.perf_counter() - clone_t0, 3)
+                        rss_clone_after = _get_process_rss_mb()
+                        logger.info(
+                            "Clone completed: job_id=%s repo_id=%s duration_s=%.3f cloned_mb=%.2f sha=%s rss_before_mb=%.2f rss_after_mb=%.2f",
+                            job_id,
+                            repo_id,
+                            clone_dur,
+                            round(cloned_info.cloned_disk_bytes / (1024.0 * 1024.0), 3),
+                            cloned_info.commit_sha or "none",
+                            rss_clone_before,
+                            rss_clone_after,
+                        )
+                        self._update_stage(job, owner_id, "scanning", 26, "Recursively scanning Python files...")
+                        self._check_guards(started_mono, cancel_event, owner_id, repo_id)
+                        scan_t0 = time.perf_counter()
+                        rss_scan_before = _get_process_rss_mb()
+                        scan_result = scanner.scan_directory(clone_dir)
+                        scan_dur = round(time.perf_counter() - scan_t0, 3)
+                        rss_scan_after = _get_process_rss_mb()
+                        logger.info(
+                            "Scan completed: job_id=%s repo_id=%s duration_s=%.3f discovered=%d py_analyzed=%d py_skipped=%d non_py_skipped=%d source_mb=%.3f rss_before_mb=%.2f rss_after_mb=%.2f",
+                            job_id,
+                            repo_id,
+                            scan_dur,
+                            scan_result.discovered_total_files,
+                            scan_result.collected_files,
+                            scan_result.skipped_files,
+                            scan_result.skipped_non_python_files,
+                            round(scan_result.total_source_bytes / (1024.0 * 1024.0), 3),
+                            rss_scan_before,
+                            rss_scan_after,
+                        )
+                        repo_info = cloned_info
             else:
                 source_dir = paths["repository"]
                 if not source_dir.is_dir():
@@ -235,7 +381,23 @@ class AnalysisJobManager:
                 repo_info.name = rec.name
                 repo_info.owner = rec.owner
                 repo_info.url = rec.url or f"{rec.source_type}://{rec.repo_id}"
+                scan_t0 = time.perf_counter()
+                rss_scan_before = _get_process_rss_mb()
                 scan_result = scanner.scan_directory(source_dir)
+                scan_dur = round(time.perf_counter() - scan_t0, 3)
+                logger.info(
+                    "Scan completed (archive): job_id=%s repo_id=%s duration_s=%.3f discovered=%d py_analyzed=%d py_skipped=%d non_py_skipped=%d source_mb=%.3f rss_before_mb=%.2f rss_after_mb=%.2f",
+                    job_id,
+                    repo_id,
+                    scan_dur,
+                    scan_result.discovered_total_files,
+                    scan_result.collected_files,
+                    scan_result.skipped_files,
+                    scan_result.skipped_non_python_files,
+                    round(scan_result.total_source_bytes / (1024.0 * 1024.0), 3),
+                    rss_scan_before,
+                    _get_process_rss_mb(),
+                )
 
             self._check_guards(started_mono, cancel_event, owner_id, repo_id)
             source_hash = compute_source_snapshot_hash(scan_result.files)
@@ -271,8 +433,11 @@ class AnalysisJobManager:
                 f"Parsing AST structures for {scan_result.collected_files} Python file(s)...",
             )
             self._check_guards(started_mono, cancel_event, owner_id, repo_id)
+            parse_t0 = time.perf_counter()
+            rss_parse_before = _get_process_rss_mb()
             parser = CodeParser(max_file_size_bytes=self.config.max_file_bytes)
             batch_parse = parser.parse_files(scan_result.files)
+            parse_dur = round(time.perf_counter() - parse_t0, 3)
             fn_count = sum(len(f.functions) for f in batch_parse.files)
             cls_count = sum(len(f.classes) for f in batch_parse.files)
             method_count = sum(
@@ -280,6 +445,18 @@ class AnalysisJobManager:
                 for pf in batch_parse.files
                 for fn in pf.functions
                 if fn.method_kind is not None
+            )
+            logger.info(
+                "AST parsing completed: job_id=%s repo_id=%s duration_s=%.3f files=%d failed=%d functions=%d classes=%d rss_before_mb=%.2f rss_after_mb=%.2f",
+                job_id,
+                repo_id,
+                parse_dur,
+                len(batch_parse.files),
+                batch_parse.failed_files,
+                fn_count,
+                cls_count,
+                rss_parse_before,
+                _get_process_rss_mb(),
             )
             analysis_status = (
                 "partial"
@@ -300,9 +477,22 @@ class AnalysisJobManager:
             # Stage 4: Dependency Graph Construction (Module 3)
             self._update_stage(job, owner_id, "graph_construction", 60, "Resolving symbols and building dependency graph...")
             self._check_guards(started_mono, cancel_event, owner_id, repo_id)
+            graph_t0 = time.perf_counter()
+            rss_graph_before = _get_process_rss_mb()
             graph = DependencyGraphBuilder().build_from_analysis(analysis_result)
+            graph_dur = round(time.perf_counter() - graph_t0, 3)
             graph_stats = graph.get_statistics()
             del analysis_result
+            logger.info(
+                "Dependency graph completed: job_id=%s repo_id=%s duration_s=%.3f nodes=%d edges=%d rss_before_mb=%.2f rss_after_mb=%.2f",
+                job_id,
+                repo_id,
+                graph_dur,
+                graph_stats.total_nodes,
+                graph_stats.total_edges,
+                rss_graph_before,
+                _get_process_rss_mb(),
+            )
             (paths["graphs"] / "graph.json").write_text(
                 graph.to_json(indent=None),  # type: ignore[arg-type]
                 encoding="utf-8",
@@ -311,18 +501,32 @@ class AnalysisJobManager:
             # Stage 5: Architecture & Quality Analysis (Module 5)
             self._update_stage(job, owner_id, "quality_analysis", 76, "Computing complexity, coupling, cycles, and hotspots...")
             self._check_guards(started_mono, cancel_event, owner_id, repo_id)
+            quality_t0 = time.perf_counter()
+            rss_quality_before = _get_process_rss_mb()
             quality_report = QualityAnalyzer().analyze(
                 graph,
                 batch_parse_result=batch_parse,
                 scanned_files=scan_result.files,
                 repository_info=repo_info,
             )
+            quality_dur = round(time.perf_counter() - quality_t0, 3)
             del batch_parse
             warnings.extend(quality_report.warnings)
             circular_count = len(quality_report.circular_dependencies)
             hotspots_count = len(quality_report.architecture_hotspots)
             quality_score = quality_report.summary.quality_score
             coverage_status = quality_report.summary.quality_score_status
+            logger.info(
+                "Quality analysis completed: job_id=%s repo_id=%s duration_s=%.3f score=%s cycles=%d hotspots=%d rss_before_mb=%.2f rss_after_mb=%.2f",
+                job_id,
+                repo_id,
+                quality_dur,
+                quality_score,
+                circular_count,
+                hotspots_count,
+                rss_quality_before,
+                _get_process_rss_mb(),
+            )
             (paths["quality"] / "quality.json").write_text(
                 quality_report.to_json(indent=None),  # type: ignore[arg-type]
                 encoding="utf-8",
@@ -355,6 +559,8 @@ class AnalysisJobManager:
             self._check_guards(started_mono, cancel_event, owner_id, repo_id)
 
             try:
+                idx_t0 = time.perf_counter()
+                rss_idx_before = _get_process_rss_mb()
                 if self.config.retrieval_mode == "lexical":
                     search_engine = SemanticSearchEngine(
                         embedder=None,
@@ -378,6 +584,21 @@ class AnalysisJobManager:
                     search_mode = "lexical_only"
                     search_status_message = (
                         "Lexical BM25 code search active (lightweight memory-optimized mode)."
+                    )
+                    heavy_loaded = [
+                        mod
+                        for mod in ("torch", "sentence_transformers", "transformers", "faiss")
+                        if mod in sys.modules
+                    ]
+                    logger.info(
+                        "BM25 lexical indexing completed: job_id=%s repo_id=%s duration_s=%.3f chunks=%d heavy_ml_loaded=%s rss_before_mb=%.2f rss_after_mb=%.2f",
+                        job_id,
+                        repo_id,
+                        round(time.perf_counter() - idx_t0, 3),
+                        indexed_chunks_count,
+                        heavy_loaded,
+                        rss_idx_before,
+                        _get_process_rss_mb(),
                     )
                 else:
                     try:
@@ -410,7 +631,22 @@ class AnalysisJobManager:
                         search_status_message = (
                             f"Semantic + lexical hybrid search active ({embedder.model_name})."
                         )
+                        logger.info(
+                            "Semantic indexing completed: job_id=%s repo_id=%s duration_s=%.3f chunks=%d rss_before_mb=%.2f rss_after_mb=%.2f",
+                            job_id,
+                            repo_id,
+                            round(time.perf_counter() - idx_t0, 3),
+                            indexed_chunks_count,
+                            rss_idx_before,
+                            _get_process_rss_mb(),
+                        )
                     except Exception as emb_exc:
+                        logger.warning(
+                            "Semantic embedding indexing failed (falling back to BM25): job_id=%s repo_id=%s error=%s",
+                            job_id,
+                            repo_id,
+                            _sanitize_error_text(str(emb_exc)),
+                        )
                         fallback_warn = (
                             f"Semantic embedding indexing skipped due to error ({emb_exc}); "
                             "using lightweight BM25 lexical search while preserving all static analysis."
@@ -437,6 +673,12 @@ class AnalysisJobManager:
                         search_mode = "lexical_fallback"
                         search_status_message = fallback_warn
             except Exception as idx_exc:
+                logger.warning(
+                    "Search indexing failed (preserving M1-M5 static analysis): job_id=%s repo_id=%s error=%s",
+                    job_id,
+                    repo_id,
+                    _sanitize_error_text(str(idx_exc)),
+                )
                 warnings.append(
                     f"Search indexing failed ({idx_exc}); core AST, graph, impact, and quality views remain available."
                 )
@@ -490,9 +732,20 @@ class AnalysisJobManager:
                 job_status="completed",
             )
         except AnalysisJobCancelledError:
+            logger.info("Analysis job cancelled: job_id=%s repo_id=%s", job_id, repo_id)
             return
         except Exception as exc:
-            err_msg = str(exc) or exc.__class__.__name__
+            err_msg = _sanitize_error_text(str(exc) or exc.__class__.__name__)
+            logger.warning(
+                "Analysis job failed: job_id=%s repo_id=%s stage=%s total_duration_s=%.3f rss_mb=%.2f error_type=%s detail=%s",
+                job_id,
+                repo_id,
+                job.current_stage,
+                round(time.monotonic() - started_mono, 3),
+                _get_process_rss_mb(),
+                type(exc).__name__,
+                err_msg,
+            )
             try:
                 job.error = err_msg
                 job.finished_at = utc_now_iso()
@@ -506,6 +759,8 @@ class AnalysisJobManager:
                     self.store.save_repository(cur_rec)
             except Exception:
                 pass
+            finally:
+                gc.collect()
         finally:
             with self._lock:
                 self._cancel_events.pop((owner_id, repo_id), None)

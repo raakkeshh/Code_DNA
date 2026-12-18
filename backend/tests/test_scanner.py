@@ -178,5 +178,41 @@ def test_symlink_junction_and_path_traversal_protection(
 
 
 def test_default_excluded_dirs_contains_expected_entries() -> None:
-    for required in (".git", ".venv", "venv", "__pycache__", "node_modules", "dist", "build"):
+    for required in (
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "node_modules",
+        "dist",
+        "build",
+        "datasets",
+        "weights",
+        "checkpoints",
+    ):
         assert required in DEFAULT_EXCLUDED_DIRS
+
+
+def test_scanner_excludes_datasets_weights_and_counts_non_python_files(tmp_path: Path) -> None:
+    repo = tmp_path / "ml_repo"
+    (repo / "models").mkdir(parents=True)
+    (repo / "datasets").mkdir()
+    (repo / "weights").mkdir()
+    (repo / "checkpoints").mkdir()
+
+    (repo / "train.py").write_text("def train():\n    return 1\n", encoding="utf-8")
+    # Legitimate Python packages named models/ must still be analyzed
+    (repo / "models" / "net.py").write_text("class Net:\n    pass\n", encoding="utf-8")
+    # Media & binary files outside .py must be counted & skipped cleanly
+    (repo / "hero.mp4").write_bytes(b"\x00\x01\x02video")
+    (repo / "frame.jpg").write_bytes(b"\xff\xd8\xff\xe0jpg")
+    (repo / "datasets" / "ignore.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "weights" / "model.pt").write_bytes(b"weights")
+    (repo / "checkpoints" / "ckpt.py").write_text("y = 2\n", encoding="utf-8")
+
+    res = RepositoryScanner().scan_directory(repo)
+    assert res.status == "complete"
+    assert [f.relative_path for f in res.files] == ["models/net.py", "train.py"]
+    assert res.collected_files == 2
+    assert res.skipped_non_python_files == 2
+    assert res.discovered_total_files == 4

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
@@ -16,6 +17,7 @@ from core.llm_provider import LLMConfigurationError
 from core.models import LLMConfig, SearchQuery
 from core.rag_engine import RAGConfig, RAGEngine
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["intelligence"], dependencies=[Depends(require_auth)])
 
 
@@ -143,6 +145,12 @@ def ask_rag_assistant(
             dotenv_path=config.dotenv_path,
         )
     except LLMConfigurationError as exc:
+        logger.warning("Assistant configuration error in /ask: %s", exc)
+        if config.enforce_server_llm:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="The assistant is temporarily unavailable.",
+            ) from exc
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
@@ -212,6 +220,12 @@ def stream_ask_rag_assistant(
             dotenv_path=config.dotenv_path,
         )
     except LLMConfigurationError as exc:
+        logger.warning("Assistant configuration error in /ask/stream: %s", exc)
+        if config.enforce_server_llm:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="The assistant is temporarily unavailable.",
+            ) from exc
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
@@ -221,11 +235,18 @@ def stream_ask_rag_assistant(
         for chunk in engine.stream_ask(
             payload.question,
             retrieval_only=is_retrieval_only,
+            use_history=payload.use_history,
             top_k=payload.top_k,
             search_mode=payload.search_mode,
             exclude_tests=payload.exclude_tests,
+            include_status_markers=False,
+            repair_on_stream_end=True,
         ):
-            if chunk.startswith("[PRELIMINARY - UNVERIFIED") or chunk.lstrip().startswith("[VALIDATION:"):
+            if (
+                chunk.startswith("[PRELIMINARY - UNVERIFIED")
+                or chunk.lstrip().startswith("[VALIDATION:")
+                or chunk.lstrip().startswith("[STREAM ERROR:")
+            ):
                 continue
             yield json.dumps({"type": "chunk", "content": chunk}) + "\n"
         final_resp = engine.last_stream_response

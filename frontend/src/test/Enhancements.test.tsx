@@ -572,4 +572,84 @@ describe('CodeDNA Module 15 Enhancements', () => {
       expect(screen.getByRole('button', { name: /Restore & Reanalyze/i })).toBeInTheDocument();
     });
   });
+
+  it('streams formatted Markdown progressively, replaces draft with validated answer, and shows friendly errors', async () => {
+    let shouldFail = false;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/auth/me')) {
+        return new Response(JSON.stringify(MOCK_SESSION), { status: 200 });
+      }
+      if (url.includes('/api/repositories/repo-enh-1/ask/stream')) {
+        if (shouldFail) {
+          return new Response(JSON.stringify({ detail: 'The assistant is temporarily unavailable.' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        const ndjson =
+          JSON.stringify({ type: 'chunk', content: '<think>internal</think>### Auth Flow\n\n| File | Symbol |\n|---|---|\n| `auth.py` | `verify` |\n\n```python\ndef verify():\n' }) +
+          '\n' +
+          JSON.stringify({
+            type: 'final',
+            response: {
+              status: 'success',
+              question: 'Explain verify',
+              detected_intent: 'code_explanation',
+              answer: '### Auth Flow\n\nValidation runs in **[E1]**.\n\n| File | Symbol |\n|---|---|\n| `auth.py` | `verify` |\n\n```python\ndef verify():\n    return True\n```',
+              citations: [
+                {
+                  evidence_id: 'E1',
+                  file_path: 'auth.py',
+                  qualified_name: 'auth.verify',
+                  start_line: 3,
+                  end_line: 9,
+                  claim_snippet: 'def verify():',
+                },
+              ],
+              relevant_files: ['auth.py'],
+              relevant_symbols: ['auth.verify'],
+              verified_findings: [],
+              recommendations: [],
+              evidence_sufficiency: 'sufficient',
+              available_sources: ['module2_ast'],
+              missing_sources: [],
+              evidence_items: [],
+              warnings: [],
+              limitations: [],
+              provider_metadata: { provider: 'openai_compatible', model_name: 'openai/gpt-oss-120b' },
+            },
+          }) +
+          '\n';
+        return new Response(ndjson, { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } });
+      }
+      if (url.includes('/api/repositories')) {
+        return new Response(JSON.stringify({ repositories: [MOCK_REPO] }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    renderApp('/assistant');
+    const input = await screen.findByPlaceholderText(/Ask a question about this repository/i);
+    fireEvent.change(input, { target: { value: 'Explain verify' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Auth Flow')).toBeInTheDocument();
+      expect(screen.getByText((_, node) => node?.tagName === 'PRE' && (node.textContent || '').includes('return True'))).toBeInTheDocument();
+      expect(screen.getAllByRole('link', { name: /auth\.py:3/i }).length).toBeGreaterThanOrEqual(1);
+    });
+    expect(screen.queryByText('internal')).not.toBeInTheDocument();
+
+    // Friendly error when assistant returns 503
+    shouldFail = true;
+    fireEvent.change(screen.getByPlaceholderText(/Ask a question about this repository/i), {
+      target: { value: 'Trigger error' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => {
+      expect(screen.getByText('The assistant is temporarily unavailable.')).toBeInTheDocument();
+    });
+  });
 });

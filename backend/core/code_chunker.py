@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass, field
+from functools import lru_cache
 import hashlib
 import re
 from typing import Callable, Iterable
@@ -32,6 +33,7 @@ _CAMEL_BOUNDARY_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _SEP_RE = re.compile(r"[_\-./:\\]+")
 
 
+@lru_cache(maxsize=16384)
 def normalize_identifier(identifier: str) -> str:
     """Convert snake_case, camelCase, PascalCase, and dotted paths into words.
 

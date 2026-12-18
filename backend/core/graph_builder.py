@@ -468,7 +468,7 @@ class DependencyGraphBuilder:
                 existing["evidence_details"].append(resolution_evidence)
             return
 
-        if graph.number_of_edges() >= self.max_edges:
+        if int(graph.graph.get("_edge_count", 0)) >= self.max_edges:
             raise GraphLimitError(
                 f"Graph edge count reached configured limit of {self.max_edges}."
             )
@@ -491,6 +491,7 @@ class DependencyGraphBuilder:
             evidence_details=evidence_details,
             confidence_category=confidence_category,
         )
+        graph.graph["_edge_count"] = int(graph.graph.get("_edge_count", 0)) + 1
 
     def build_from_analysis(
         self,

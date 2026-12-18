@@ -193,6 +193,7 @@ class RepositoryInfo:
     ingested_at: str = ""
     scanned_file_count: int = 0
     total_source_bytes: int = 0
+    cloned_disk_bytes: int = 0
     language: str = "Python"
     source_snapshot_hash: str | None = None
 
@@ -254,6 +255,8 @@ class ScanResult:
     total_python_files: int = 0
     collected_files: int = 0
     skipped_files: int = 0
+    discovered_total_files: int = 0
+    skipped_non_python_files: int = 0
     total_source_bytes: int = 0
     status: str = "complete"
 
@@ -263,6 +266,8 @@ class ScanResult:
             "total_python_files": self.total_python_files,
             "collected_files": self.collected_files,
             "skipped_files": self.skipped_files,
+            "discovered_total_files": self.discovered_total_files,
+            "skipped_non_python_files": self.skipped_non_python_files,
             "total_source_bytes": self.total_source_bytes,
             "status": self.status,
             "warnings": list(self.warnings),
