@@ -1,0 +1,202 @@
+[
+  {
+    "id": "q01",
+    "category": "natural_language",
+    "query": "Where does the application validate GitHub URLs?",
+    "relevant_symbols": [
+      "core.repository.validate_github_url"
+    ],
+    "relevant_files": [
+      "core/repository.py"
+    ]
+  },
+  {
+    "id": "q02",
+    "category": "natural_language",
+    "query": "Show me the function responsible for cloning repositories.",
+    "relevant_symbols": [
+      "core.repository.RepositoryManager.clone_repository",
+      "core.repository.RepositoryManager.temporary_clone",
+      "core.repository.build_clone_command"
+    ],
+    "relevant_files": [
+      "core/repository.py"
+    ]
+  },
+  {
+    "id": "q03",
+    "category": "natural_language",
+    "query": "How are circular dependencies detected?",
+    "relevant_symbols": [
+      "core.architecture_analyzer.ArchitectureAnalyzer._detect_circular_dependencies",
+      "core.architecture_analyzer._find_shortest_cycle_in_scc"
+    ],
+    "relevant_files": [
+      "core/architecture_analyzer.py"
+    ]
+  },
+  {
+    "id": "q04",
+    "category": "natural_language",
+    "query": "Where is reverse BFS implemented?",
+    "relevant_symbols": [
+      "core.impact_analyzer.ImpactAnalyzer._run_reverse_bfs"
+    ],
+    "relevant_files": [
+      "core/impact_analyzer.py"
+    ]
+  },
+  {
+    "id": "q05",
+    "category": "natural_language",
+    "query": "Which function calculates cyclomatic complexity?",
+    "relevant_symbols": [
+      "core.complexity_analyzer.ComplexityAnalyzer.analyze_source",
+      "core.complexity_analyzer._FunctionBodyAnalyzer.analyze_body"
+    ],
+    "relevant_files": [
+      "core/complexity_analyzer.py"
+    ]
+  },
+  {
+    "id": "q06",
+    "category": "paraphrase",
+    "query": "Find where repository files are walked recursively while excluding virtual environments and symlinks.",
+    "relevant_symbols": [
+      "core.scanner.RepositoryScanner.scan_directory",
+      "core.scanner._is_symlink_or_reparse_point"
+    ],
+    "relevant_files": [
+      "core/scanner.py"
+    ]
+  },
+  {
+    "id": "q07",
+    "category": "paraphrase",
+    "query": "Parse Python source code into AST functions, classes, imports, calls, and variables safely.",
+    "relevant_symbols": [
+      "core.parser.CodeParser.parse_source"
+    ],
+    "relevant_files": [
+      "core/parser.py"
+    ]
+  },
+  {
+    "id": "q08",
+    "category": "paraphrase",
+    "query": "How does CodeDNA assess structural change risk levels and identify relevant tests?",
+    "relevant_symbols": [
+      "core.risk_analyzer.RiskAnalyzer.assess",
+      "core.risk_analyzer.identify_relevant_tests"
+    ],
+    "relevant_files": [
+      "core/risk_analyzer.py"
+    ]
+  },
+  {
+    "id": "q09",
+    "category": "exact_identifier",
+    "query": "CodeParser.parse_file",
+    "relevant_symbols": [
+      "core.parser.CodeParser.parse_file"
+    ],
+    "relevant_files": [
+      "core/parser.py"
+    ]
+  },
+  {
+    "id": "q10",
+    "category": "exact_identifier",
+    "query": "DependencyGraphBuilder.build_from_analysis",
+    "relevant_symbols": [
+      "core.graph_builder.DependencyGraphBuilder.build_from_analysis"
+    ],
+    "relevant_files": [
+      "core/graph_builder.py"
+    ]
+  },
+  {
+    "id": "q11",
+    "category": "exact_identifier",
+    "query": "SymbolResolver.resolve_all_imports",
+    "relevant_symbols": [
+      "core.symbol_resolver.SymbolResolver.resolve_all_imports"
+    ],
+    "relevant_files": [
+      "core/symbol_resolver.py"
+    ]
+  },
+  {
+    "id": "q12",
+    "category": "exact_identifier",
+    "query": "build_sanitized_git_env",
+    "relevant_symbols": [
+      "core.repository.build_sanitized_git_env"
+    ],
+    "relevant_files": [
+      "core/repository.py"
+    ]
+  },
+  {
+    "id": "q13",
+    "category": "natural_language",
+    "query": "How are PageRank and coupling centrality computed for architecture hotspots?",
+    "relevant_symbols": [
+      "core.architecture_analyzer.ArchitectureAnalyzer._compute_coupling_and_centrality",
+      "core.architecture_analyzer._compute_pagerank"
+    ],
+    "relevant_files": [
+      "core/architecture_analyzer.py"
+    ]
+  },
+  {
+    "id": "q14",
+    "category": "natural_language",
+    "query": "Convert camelCase and snake_case identifiers into space-separated normalized words.",
+    "relevant_symbols": [
+      "core.code_chunker.normalize_identifier"
+    ],
+    "relevant_files": [
+      "core/code_chunker.py"
+    ]
+  },
+  {
+    "id": "q15",
+    "category": "natural_language",
+    "query": "Validate vector index directory names against path traversal and verify SHA-256 manifest integrity.",
+    "relevant_symbols": [
+      "core.vector_store.resolve_index_dir",
+      "core.vector_store.validate_index_name",
+      "core.vector_store.VectorStore.load"
+    ],
+    "relevant_files": [
+      "core/vector_store.py"
+    ]
+  },
+  {
+    "id": "q16",
+    "category": "cross_file",
+    "query": "Orchestrate cloning, scanning, parsing, and building the NetworkX dependency graph.",
+    "relevant_symbols": [
+      "core.pipeline.build_remote_dependency_graph",
+      "core.pipeline.build_local_dependency_graph"
+    ],
+    "relevant_files": [
+      "core/pipeline.py"
+    ]
+  },
+  {
+    "id": "q17",
+    "category": "out_of_scope",
+    "query": "Configure Kubernetes Helm chart ingress autoscaling and Prometheus alerts.",
+    "relevant_symbols": [],
+    "relevant_files": []
+  },
+  {
+    "id": "q18",
+    "category": "out_of_scope",
+    "query": "Render React Redux authentication provider with OAuth2 JWT cookies.",
+    "relevant_symbols": [],
+    "relevant_files": []
+  }
+]

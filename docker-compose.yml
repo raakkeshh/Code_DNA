@@ -1,0 +1,80 @@
+services:
+  mongodb:
+    image: mongo:7
+    container_name: codedna-mongodb
+    ports:
+      - "27017:27017"
+    volumes:
+      - codedna_mongo:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: codedna-backend
+    ports:
+      - "${CODEDNA_BACKEND_PORT:-8000}:8000"
+    environment:
+      ENVIRONMENT: "${ENVIRONMENT:-production}"
+      STORAGE_ROOT: /app/data
+      HF_HOME: /app/hf_cache
+      MONGODB_URI: "${MONGODB_URI:-mongodb://mongodb:27017}"
+      MONGODB_DATABASE: "${MONGODB_DATABASE:-codedna}"
+      SESSION_SECRET: "${SESSION_SECRET:-change-me-in-production}"
+      COOKIE_SECURE: "${COOKIE_SECURE:-false}"
+      COOKIE_SAMESITE: "${COOKIE_SAMESITE:-lax}"
+      CORS_ALLOWED_ORIGINS: "${CORS_ALLOWED_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080,http://localhost:5173}"
+      CODEDNA_DEFAULT_LLM_PROVIDER: "${CODEDNA_DEFAULT_LLM_PROVIDER:-openai_compatible}"
+      CODEDNA_LLM_MODEL: "${CODEDNA_LLM_MODEL:-openai/gpt-oss-120b}"
+      CODEDNA_ENFORCE_SERVER_LLM: "${CODEDNA_ENFORCE_SERVER_LLM:-true}"
+      CODEDNA_OLLAMA_BASE_URL: "${CODEDNA_OLLAMA_BASE_URL:-http://host.docker.internal:11434}"
+      CODEDNA_ALLOW_REMOTE: "${CODEDNA_ALLOW_REMOTE:-false}"
+      CODEDNA_OPENAI_BASE_URL: "${CODEDNA_OPENAI_BASE_URL:-https://api.groq.com/openai/v1}"
+      CODEDNA_LLM_API_KEY: "${CODEDNA_LLM_API_KEY:-}"
+      CODEDNA_API_TOKEN: "${CODEDNA_API_TOKEN:-}"
+      CODEDNA_EMBEDDING_MODEL: "${CODEDNA_EMBEDDING_MODEL:-sentence-transformers/all-MiniLM-L6-v2}"
+      CODEDNA_EMBEDDING_DEVICE: "${CODEDNA_EMBEDDING_DEVICE:-cpu}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    volumes:
+      - codedna_data:/app/data
+      - codedna_hf_cache:/app/hf_cache
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: codedna-frontend
+    ports:
+      - "${CODEDNA_FRONTEND_PORT:-8080}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  codedna_mongo:
+  codedna_data:
+  codedna_hf_cache:

@@ -1,0 +1,55 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: codedna-backend
+    ports:
+      - "${CODEDNA_BACKEND_PORT:-8000}:8000"
+    environment:
+      CODEDNA_STORAGE_DIR: /app/data
+      HF_HOME: /app/hf_cache
+      CODEDNA_CORS_ORIGINS: "${CODEDNA_CORS_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080,http://localhost:5173}"
+      CODEDNA_DEFAULT_LLM_PROVIDER: "${CODEDNA_DEFAULT_LLM_PROVIDER:-mock}"
+      CODEDNA_LLM_MODEL: "${CODEDNA_LLM_MODEL:-mock-codedna-v1}"
+      CODEDNA_OLLAMA_BASE_URL: "${CODEDNA_OLLAMA_BASE_URL:-http://host.docker.internal:11434}"
+      CODEDNA_ALLOW_REMOTE: "${CODEDNA_ALLOW_REMOTE:-false}"
+      CODEDNA_OPENAI_BASE_URL: "${CODEDNA_OPENAI_BASE_URL:-https://api.openai.com/v1}"
+      CODEDNA_LLM_API_KEY: "${CODEDNA_LLM_API_KEY:-}"
+      CODEDNA_API_TOKEN: "${CODEDNA_API_TOKEN:-}"
+      CODEDNA_EMBEDDING_MODEL: "${CODEDNA_EMBEDDING_MODEL:-sentence-transformers/all-MiniLM-L6-v2}"
+      CODEDNA_EMBEDDING_DEVICE: "${CODEDNA_EMBEDDING_DEVICE:-cpu}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - codedna_data:/app/data
+      - codedna_hf_cache:/app/hf_cache
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: codedna-frontend
+    ports:
+      - "${CODEDNA_FRONTEND_PORT:-8080}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  codedna_data:
+  codedna_hf_cache:

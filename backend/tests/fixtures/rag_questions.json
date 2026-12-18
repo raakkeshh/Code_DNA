@@ -1,0 +1,200 @@
+[
+  {
+    "id": "rag_01",
+    "category": "repository_ingestion",
+    "question": "How does repository scanning work and what directories are excluded?",
+    "expected_intent": "code_explanation",
+    "expected_symbols": ["core.scanner.RepositoryScanner.scan_directory"],
+    "expected_files": ["core/scanner.py"],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_02",
+    "category": "repository_ingestion",
+    "question": "Where does CodeDNA validate HTTPS GitHub repository URLs?",
+    "expected_intent": "symbol_discovery",
+    "expected_symbols": ["core.repository.validate_github_url"],
+    "expected_files": ["core/repository.py"],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_03",
+    "category": "repository_ingestion",
+    "question": "How are remote repositories safely shallow-cloned and cleaned up?",
+    "expected_intent": "code_explanation",
+    "expected_symbols": ["core.repository.RepositoryManager.clone_repository", "core.repository.RepositoryManager.temporary_clone"],
+    "expected_files": ["core/repository.py"],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_04",
+    "category": "ast_parsing",
+    "question": "How does CodeParser.parse_source extract Python functions and classes safely?",
+    "expected_intent": "code_explanation",
+    "expected_symbols": ["core.parser.CodeParser.parse_source"],
+    "expected_files": ["core/parser.py"],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_05",
+    "category": "ast_parsing",
+    "question": "Where does AST path containment check reject paths outside root_dir?",
+    "expected_intent": "symbol_discovery",
+    "expected_symbols": ["core.parser.CodeParser.parse_file"],
+    "expected_files": ["core/parser.py"],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_06",
+    "category": "dependency_graph",
+    "question": "How does DependencyGraphBuilder build the NetworkX MultiDiGraph?",
+    "expected_intent": "code_explanation",
+    "expected_symbols": ["core.graph_builder.DependencyGraphBuilder.build", "core.graph_builder.DependencyGraphBuilder.build_from_analysis"],
+    "expected_files": ["core/graph_builder.py"],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_07",
+    "category": "dependency_graph",
+    "question": "What does core.symbol_resolver.SymbolResolver.resolve_all_imports depend on or resolve?",
+    "expected_intent": "dependency_analysis",
+    "expected_symbols": ["core.symbol_resolver.SymbolResolver.resolve_all_imports"],
+    "expected_files": ["core/symbol_resolver.py"],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_08",
+    "category": "dependency_graph",
+    "question": "How does DependencyGraph project file-level dependencies?",
+    "expected_intent": "code_explanation",
+    "expected_symbols": ["core.graph_builder.DependencyGraph.project_file_dependencies"],
+    "expected_files": ["core/graph_builder.py"],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_09",
+    "category": "change_impact",
+    "question": "What happens if CodeParser.parse_source changes?",
+    "expected_intent": "change_impact",
+    "expected_symbols": ["core.parser.CodeParser.parse_source"],
+    "expected_files": ["core/parser.py"],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_10",
+    "category": "change_impact",
+    "question": "Where is reverse BFS implemented for change impact traversal?",
+    "expected_intent": "symbol_discovery",
+    "expected_symbols": ["core.impact_analyzer.ImpactAnalyzer._run_reverse_bfs"],
+    "expected_files": ["core/impact_analyzer.py"],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_11",
+    "category": "risk_analysis",
+    "question": "How does RiskAnalyzer assess structural risk and blast radius for core/parser.py?",
+    "expected_intent": "risk_analysis",
+    "expected_symbols": ["core.risk_analyzer.RiskAnalyzer.assess", "core.parser"],
+    "expected_files": ["core/risk_analyzer.py", "core/parser.py"],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_12",
+    "category": "test_recommendation",
+    "question": "Which tests cover changes in core/repository.py?",
+    "expected_intent": "test_recommendation",
+    "expected_symbols": ["core.repository"],
+    "expected_files": ["core/repository.py", "core/risk_analyzer.py"],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_13",
+    "category": "code_quality",
+    "question": "Where is cyclomatic complexity calculated for functions?",
+    "expected_intent": "code_quality",
+    "expected_symbols": ["core.complexity_analyzer.ComplexityAnalyzer.analyze_source", "core.complexity_analyzer._FunctionBodyAnalyzer.analyze_body"],
+    "expected_files": ["core/complexity_analyzer.py"],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_14",
+    "category": "circular_dependencies",
+    "question": "How are circular dependencies detected across files and components?",
+    "expected_intent": "architecture_explanation",
+    "expected_symbols": ["core.architecture_analyzer.ArchitectureAnalyzer._detect_circular_dependencies"],
+    "expected_files": ["core/architecture_analyzer.py"],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_15",
+    "category": "architecture",
+    "question": "How are coupling fan-in, fan-out, and PageRank computed?",
+    "expected_intent": "architecture_explanation",
+    "expected_symbols": ["core.architecture_analyzer.ArchitectureAnalyzer._compute_coupling_and_centrality"],
+    "expected_files": ["core/architecture_analyzer.py"],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_16",
+    "category": "refactoring",
+    "question": "How can I refactor high complexity hotspots in core/complexity_analyzer.py?",
+    "expected_intent": "refactoring_suggestion",
+    "expected_symbols": ["core.complexity_analyzer.ComplexityAnalyzer.analyze_source"],
+    "expected_files": ["core/complexity_analyzer.py"],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_17",
+    "category": "semantic_search",
+    "question": "How does VectorStore verify SHA-256 integrity and prevent path traversal?",
+    "expected_intent": "code_explanation",
+    "expected_symbols": ["core.vector_store.VectorStore.load", "core.vector_store.resolve_index_dir"],
+    "expected_files": ["core/vector_store.py"],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_18",
+    "category": "semantic_search",
+    "question": "Where does CodeDNA convert camelCase and snake_case identifiers into words?",
+    "expected_intent": "symbol_discovery",
+    "expected_symbols": ["core.code_chunker.normalize_identifier"],
+    "expected_files": ["core/code_chunker.py"],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_19",
+    "category": "general_overview",
+    "question": "Give a high-level overview of the main modules and pipeline in this repository.",
+    "expected_intent": "general_understanding",
+    "expected_symbols": [],
+    "expected_files": ["core/pipeline.py"],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_20",
+    "category": "ambiguous",
+    "question": "How does this work?",
+    "expected_intent": "code_explanation",
+    "expected_symbols": [],
+    "expected_files": [],
+    "out_of_scope": false
+  },
+  {
+    "id": "rag_21",
+    "category": "out_of_scope",
+    "question": "How do I configure Kubernetes Helm chart ingress autoscaling and Prometheus alerts?",
+    "expected_intent": "out_of_scope",
+    "expected_symbols": [],
+    "expected_files": [],
+    "out_of_scope": true
+  },
+  {
+    "id": "rag_22",
+    "category": "out_of_scope",
+    "question": "How does the React Redux OAuth2 JWT cookie provider handle refresh tokens?",
+    "expected_intent": "out_of_scope",
+    "expected_symbols": [],
+    "expected_files": [],
+    "out_of_scope": true
+  }
+]

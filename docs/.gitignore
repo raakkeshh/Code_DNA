@@ -1,0 +1,54 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python cache & artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Testing & coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Environment variables
+.env
+
+# Temporary repositories and generated analysis/graph/impact/quality/search outputs
+codedna_repo_*/
+temp_repos/
+indexes/
+.embedding_cache/
+analysis.json
+*_analysis.json
+graph.json
+*_graph.json
+impact_report.json
+*_impact_report.json
+quality_report.json
+*_quality_report.json
+*_architecture_report.json
+search_report.json
+*_search_report.json
+search_evaluation.json
+*_search_evaluation.json
+rag_response.json
+*_rag_response.json
+rag_evaluation.json
+*_rag_evaluation.json
+
+# Frontend & Deployment Artifacts
+node_modules/
+dist/
+backend/data/
+data/
+hf_cache/
+
+# IDE
+.vscode/
+.idea/

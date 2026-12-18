@@ -1,0 +1,56 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python cache & artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Testing & coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Environment variables (NEVER commit secrets)
+.env
+.env.local
+frontend/.env.local
+
+# Generated repository workspaces, vector indexes, and report dumps
+backend/data/
+backend/indexes/
+backend/.embedding_cache/
+codedna_repo_*/
+temp_repos/
+indexes/
+.embedding_cache/
+data/
+hf_cache/
+# Generated CodeDNA reports
+/backend/analysis.json
+/backend/codedna_*.json
+/backend/core_graph.json
+/backend/local_*.json
+/backend/rag_*.json
+/backend/search_evaluation.json
+/backend/shl_*.json
+
+# Runtime storage
+/backend/data/
+/backend/indexes/
+/backend/storage/
+
+# Frontend build outputs & dependencies
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+
+# IDE
+.vscode/
+.idea/
