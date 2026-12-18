@@ -122,17 +122,26 @@ class VectorStore:
     def build(
         self,
         chunks: list[CodeChunk],
-        embeddings: Any,
+        embeddings: Any = None,
         *,
         expected_dimension: int | None = None,
     ) -> None:
-        """Populate the vector index from ``chunks`` and normalized float32 vectors."""
-        import numpy as np
-
+        """Populate the index from ``chunks`` and optional float32 vectors (None => lexical-only)."""
         if len(chunks) > self.max_chunks:
             raise IndexLimitError(
                 f"Chunk count ({len(chunks)}) exceeds limit of {self.max_chunks}."
             )
+
+        if embeddings is None:
+            self.chunks = list(chunks)
+            self.embeddings = None
+            self.dimension = 0
+            self._faiss_index = None
+            self.backend = "lexical"
+            self.chunk_id_to_pos = {chunk.chunk_id: idx for idx, chunk in enumerate(self.chunks)}
+            return
+
+        import numpy as np
 
         if not chunks:
             self.chunks = []
@@ -180,7 +189,7 @@ class VectorStore:
 
         if top_k <= 0:
             raise ValueError("top_k must be positive.")
-        if self.is_empty:
+        if self.is_empty or self.embeddings is None or self.dimension == 0:
             return []
         if allowed_indices is not None and len(allowed_indices) == 0:
             return []
@@ -283,9 +292,7 @@ class VectorStore:
         chunking_config: dict[str, Any],
         embedding_config: dict[str, Any] | None = None,
     ) -> IndexManifest:
-        """Persist chunks, numeric embeddings, manifest, and local FAISS index."""
-        import numpy as np
-
+        """Persist chunks, numeric embeddings (when enabled), manifest, and local FAISS index."""
         target_dir = Path(index_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -295,17 +302,33 @@ class VectorStore:
         faiss_path = target_dir / "index.faiss"
 
         chunks_payload = [chunk.to_dict() for chunk in self.chunks]
-        chunks_bytes = json.dumps(chunks_payload, indent=2).encode("utf-8")
+        chunks_bytes = json.dumps(chunks_payload, separators=(",", ":")).encode("utf-8")
         chunks_path.write_bytes(chunks_bytes)
 
-        arr = (
-            self.embeddings
-            if self.embeddings is not None
-            else np.empty((0, self.dimension), dtype=np.float32)
-        )
-        with embeddings_path.open("wb") as fh:
-            np.save(fh, arr, allow_pickle=False)
-        embeddings_bytes = embeddings_path.read_bytes()
+        is_lexical = self.backend == "lexical" or (self.embeddings is None and len(self.chunks) > 0)
+        if is_lexical:
+            embeddings_bytes = b"lexical-only"
+            if embeddings_path.exists():
+                embeddings_path.unlink()
+            if faiss_path.exists():
+                faiss_path.unlink()
+            norm_label = "none"
+            backend_label = "lexical"
+            dim_val = 0
+        else:
+            import numpy as np
+
+            arr = (
+                self.embeddings
+                if self.embeddings is not None
+                else np.empty((0, self.dimension), dtype=np.float32)
+            )
+            with embeddings_path.open("wb") as fh:
+                np.save(fh, arr, allow_pickle=False)
+            embeddings_bytes = embeddings_path.read_bytes()
+            norm_label = "l2"
+            backend_label = self.backend
+            dim_val = self.dimension
 
         integrity_sha = _compute_integrity_digest(chunks_bytes, embeddings_bytes)
         manifest = IndexManifest(
@@ -317,18 +340,18 @@ class VectorStore:
             commit_sha=commit_sha,
             model_name=model_name,
             model_revision=model_revision,
-            embedding_dimension=self.dimension,
-            normalization="l2",
+            embedding_dimension=dim_val,
+            normalization=norm_label,
             embedding_config=dict(embedding_config or {}),
             chunking_config=chunking_config,
             chunk_count=len(self.chunks),
-            index_backend=self.backend,
+            index_backend=backend_label,
             created_at=datetime.now(timezone.utc).isoformat(),
             integrity_sha256=integrity_sha,
         )
         manifest_path.write_text(manifest.to_json(indent=2), encoding="utf-8")
 
-        if self._faiss_index is not None and self._faiss is not None:
+        if not is_lexical and self._faiss_index is not None and self._faiss is not None:
             self._faiss.write_index(self._faiss_index, str(faiss_path))
         elif faiss_path.exists():
             faiss_path.unlink()
@@ -346,9 +369,7 @@ class VectorStore:
         max_index_bytes: int = DEFAULT_MAX_INDEX_BYTES,
         max_metadata_bytes: int = DEFAULT_MAX_METADATA_FILE_BYTES,
     ) -> tuple[VectorStore, IndexManifest]:
-        """Validate and reload a persisted search index safely without pickle."""
-        import numpy as np
-
+        """Validate and reload a persisted vector or lexical index safely without pickle."""
         target_dir = Path(index_dir)
         manifest_path = target_dir / "manifest.json"
         chunks_path = target_dir / "chunks.json"
@@ -356,9 +377,9 @@ class VectorStore:
 
         if not target_dir.exists() or not manifest_path.exists():
             raise IndexNotFoundError(f"Search index not found in '{target_dir}'.")
-        if not chunks_path.exists() or not embeddings_path.exists():
+        if not chunks_path.exists():
             raise IndexCorruptedError(
-                f"Persisted index in '{target_dir}' is missing chunks.json or embeddings.npy."
+                f"Persisted index in '{target_dir}' is missing chunks.json."
             )
 
         for meta_file in (manifest_path, chunks_path):
@@ -366,10 +387,6 @@ class VectorStore:
                 raise IndexLimitError(
                     f"Metadata file '{meta_file.name}' exceeds limit of {max_metadata_bytes} bytes."
                 )
-        if embeddings_path.stat().st_size > max_index_bytes:
-            raise IndexLimitError(
-                f"Embeddings file exceeds limit of {max_index_bytes} bytes."
-            )
 
         try:
             manifest_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -420,14 +437,25 @@ class VectorStore:
                 f"Manifest chunk_count ({manifest.chunk_count}) exceeds limit ({max_chunks})."
             )
 
-        if expected_model_name and manifest.model_name != expected_model_name:
+        is_lexical = manifest.index_backend == "lexical"
+        if not is_lexical:
+            if not embeddings_path.exists():
+                raise IndexCorruptedError(
+                    f"Persisted index in '{target_dir}' is missing embeddings.npy."
+                )
+            if embeddings_path.stat().st_size > max_index_bytes:
+                raise IndexLimitError(
+                    f"Embeddings file exceeds limit of {max_index_bytes} bytes."
+                )
+
+        if expected_model_name and not is_lexical and manifest.model_name != expected_model_name:
             raise IndexIncompatibleError(
                 f"Index was built with model '{manifest.model_name}', "
                 f"but '{expected_model_name}' was requested."
             )
 
         chunks_bytes = chunks_path.read_bytes()
-        embeddings_bytes = embeddings_path.read_bytes()
+        embeddings_bytes = b"lexical-only" if is_lexical else embeddings_path.read_bytes()
         actual_sha = _compute_integrity_digest(chunks_bytes, embeddings_bytes)
         if actual_sha != manifest.integrity_sha256:
             raise IndexCorruptedError(
@@ -443,6 +471,17 @@ class VectorStore:
             raise IndexCorruptedError("chunks.json count does not match manifest chunk_count.")
 
         chunks = [_deserialize_chunk(item) for item in raw_chunks]
+
+        if is_lexical:
+            store = cls(
+                prefer_faiss=False,
+                max_chunks=max_chunks,
+                max_index_bytes=max_index_bytes,
+            )
+            store.build(chunks, None, expected_dimension=0)
+            return store, manifest
+
+        import numpy as np
 
         try:
             with embeddings_path.open("rb") as fh:

@@ -15,7 +15,7 @@ services:
       - key: FRONTEND_DIST_DIR
         value: /app/frontend_dist
       # Note: Render Free instances use ephemeral container disk (/app/data).
-      # Accounts, sessions, and project records persist in MongoDB Atlas.
+      # Accounts, sessions, jobs, and project records persist in MongoDB Atlas.
       # Upgrade to a paid Render plan to attach a persistent disk at /app/data.
       - key: STORAGE_ROOT
         value: /app/data
@@ -29,8 +29,23 @@ services:
         generateValue: true
       - key: SESSION_TTL_HOURS
         value: "168"
+      # Free-tier 512 MB memory optimizations
+      - key: CODEDNA_RETRIEVAL_MODE
+        value: lexical
       - key: CODEDNA_MAX_CONCURRENT_JOBS
         value: "1"
+      - key: CODEDNA_MAX_CACHED_REPOS
+        value: "1"
+      - key: MAX_UPLOAD_SIZE
+        value: "15728640"
+      - key: MAX_EXTRACTED_SIZE
+        value: "26214400"
+      - key: MAX_ARCHIVE_FILE_COUNT
+        value: "2500"
+      - key: CODEDNA_JOB_TIMEOUT_SECONDS
+        value: "240"
+      - key: CODEDNA_STALE_JOB_SECONDS
+        value: "300"
       - key: CODEDNA_DEFAULT_LLM_PROVIDER
         value: retrieval_only
       - key: CODEDNA_ENFORCE_SERVER_LLM

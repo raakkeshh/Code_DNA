@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+import gc
 import json
 from pathlib import Path
 import threading
@@ -81,6 +82,14 @@ class AnalysisJobManager:
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Project '{rec.name}' is being deleted.",
             )
+        if rec.source_type == "archive" and not rec.source_available:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Uploaded source files for '{rec.name}' were cleared after a server restart. "
+                    "Please re-upload your .zip archive to reanalyze."
+                ),
+            )
         if rec.status == "analyzing" and rec.last_job_id:
             try:
                 existing = self.store.get_job(rec.last_job_id, owner_id)
@@ -109,6 +118,8 @@ class AnalysisJobManager:
                 )
             ],
             created_at=now,
+            updated_at=now,
+            heartbeat_at=now,
         )
         self.store.save_job(job, owner_id)
 
@@ -143,11 +154,15 @@ class AnalysisJobManager:
         *,
         job_status: str = "running",
     ) -> None:
+        now = utc_now_iso()
         job.status = job_status  # type: ignore[assignment]
         job.current_stage = stage
         job.progress_percent = progress
+        job.updated_at = now
+        if job_status in ("queued", "running"):
+            job.heartbeat_at = now
         if job.started_at is None and job_status == "running":
-            job.started_at = utc_now_iso()
+            job.started_at = now
         job.stage_history.append(
             JobStageProgress(stage=stage, progress_percent=progress, message=message)  # type: ignore[arg-type]
         )
@@ -242,9 +257,10 @@ class AnalysisJobManager:
                 for sf in scan_result.files
             ]
             (paths["analysis"] / "scanned_files.json").write_text(
-                json.dumps(scanned_payload, indent=2),
+                json.dumps(scanned_payload, separators=(",", ":")),
                 encoding="utf-8",
             )
+            del scanned_payload
 
             # Stage 3: AST Parsing (Module 2)
             self._update_stage(
@@ -257,6 +273,14 @@ class AnalysisJobManager:
             self._check_guards(started_mono, cancel_event, owner_id, repo_id)
             parser = CodeParser(max_file_size_bytes=self.config.max_file_bytes)
             batch_parse = parser.parse_files(scan_result.files)
+            fn_count = sum(len(f.functions) for f in batch_parse.files)
+            cls_count = sum(len(f.classes) for f in batch_parse.files)
+            method_count = sum(
+                1
+                for pf in batch_parse.files
+                for fn in pf.functions
+                if fn.method_kind is not None
+            )
             analysis_status = (
                 "partial"
                 if (scan_result.status == "partial" or batch_parse.failed_files > 0)
@@ -269,7 +293,7 @@ class AnalysisJobManager:
                 status=analysis_status,
             )
             (paths["analysis"] / "analysis.json").write_text(
-                analysis_result.to_json(indent=2),
+                analysis_result.to_json(indent=None),  # type: ignore[arg-type]
                 encoding="utf-8",
             )
 
@@ -277,7 +301,12 @@ class AnalysisJobManager:
             self._update_stage(job, owner_id, "graph_construction", 60, "Resolving symbols and building dependency graph...")
             self._check_guards(started_mono, cancel_event, owner_id, repo_id)
             graph = DependencyGraphBuilder().build_from_analysis(analysis_result)
-            (paths["graphs"] / "graph.json").write_text(graph.to_json(indent=2), encoding="utf-8")
+            graph_stats = graph.get_statistics()
+            del analysis_result
+            (paths["graphs"] / "graph.json").write_text(
+                graph.to_json(indent=None),  # type: ignore[arg-type]
+                encoding="utf-8",
+            )
 
             # Stage 5: Architecture & Quality Analysis (Module 5)
             self._update_stage(job, owner_id, "quality_analysis", 76, "Computing complexity, coupling, cycles, and hotspots...")
@@ -288,49 +317,138 @@ class AnalysisJobManager:
                 scanned_files=scan_result.files,
                 repository_info=repo_info,
             )
+            del batch_parse
             warnings.extend(quality_report.warnings)
-            (paths["quality"] / "quality.json").write_text(quality_report.to_json(indent=2), encoding="utf-8")
+            circular_count = len(quality_report.circular_dependencies)
+            hotspots_count = len(quality_report.architecture_hotspots)
+            quality_score = quality_report.summary.quality_score
+            coverage_status = quality_report.summary.quality_score_status
+            (paths["quality"] / "quality.json").write_text(
+                quality_report.to_json(indent=None),  # type: ignore[arg-type]
+                encoding="utf-8",
+            )
+            gc.collect()
 
-            # Stage 6: Semantic Search Chunking & Indexing (Module 6)
-            self._update_stage(job, owner_id, "indexing", 90, "Generating AST chunks and vector/BM25 search index...")
-            self._check_guards(started_mono, cancel_event, owner_id, repo_id)
-            embedder = self.store.get_embedder()
-            emb_cfg = EmbeddingConfig(
-                model_name=embedder.model_name,
-                model_revision=embedder.model_revision,
-                device=self.config.embedding_device,
-            )
+            # Stage 6: Independent Search Chunking & Indexing (Module 6)
+            # Failure here NEVER discards completed static analysis (M1-M5).
             chunk_cfg = ChunkingConfig(max_chunk_tokens=max_chunk_tokens)
-            search_engine = SemanticSearchEngine(
-                embedder=embedder,
-                embedding_config=emb_cfg,
-                chunking_config=chunk_cfg,
-            )
-            search_engine.attach_enrichment(
-                dependency_graph=graph,
-                quality_report=quality_report,
-            )
-            index_res = search_engine.build_index(
-                scan_result.files,
-                repository_info=repo_info,
-                index_name=repo_id,
-                persist_dir=paths["indexes"],
-                use_cache=not rebuild_index,
-            )
-            warnings.extend(index_res.warnings)
+            indexed_chunks_count = 0
+            search_mode = "lexical_only" if self.config.retrieval_mode == "lexical" else "semantic_hybrid"
+            search_status_message: str | None = None
+
+            if self.config.retrieval_mode == "lexical":
+                self._update_stage(
+                    job,
+                    owner_id,
+                    "indexing",
+                    90,
+                    "Building lightweight BM25 lexical search index...",
+                )
+            else:
+                self._update_stage(
+                    job,
+                    owner_id,
+                    "indexing",
+                    90,
+                    "Generating AST chunks and vector/BM25 search index...",
+                )
+            self._check_guards(started_mono, cancel_event, owner_id, repo_id)
+
+            try:
+                if self.config.retrieval_mode == "lexical":
+                    search_engine = SemanticSearchEngine(
+                        embedder=None,
+                        embedding_config=EmbeddingConfig(model_name="bm25-lexical"),
+                        chunking_config=chunk_cfg,
+                        enable_embeddings=False,
+                    )
+                    search_engine.attach_enrichment(
+                        dependency_graph=graph,
+                        quality_report=quality_report,
+                    )
+                    index_res = search_engine.build_index(
+                        scan_result.files,
+                        repository_info=repo_info,
+                        index_name=repo_id,
+                        persist_dir=paths["indexes"],
+                        use_cache=False,
+                    )
+                    indexed_chunks_count = index_res.total_chunks
+                    warnings.extend(index_res.warnings)
+                    search_mode = "lexical_only"
+                    search_status_message = (
+                        "Lexical BM25 code search active (lightweight memory-optimized mode)."
+                    )
+                else:
+                    try:
+                        embedder = self.store.get_embedder()
+                        emb_cfg = EmbeddingConfig(
+                            model_name=embedder.model_name,
+                            model_revision=embedder.model_revision,
+                            device=self.config.embedding_device,
+                        )
+                        search_engine = SemanticSearchEngine(
+                            embedder=embedder,
+                            embedding_config=emb_cfg,
+                            chunking_config=chunk_cfg,
+                            enable_embeddings=True,
+                        )
+                        search_engine.attach_enrichment(
+                            dependency_graph=graph,
+                            quality_report=quality_report,
+                        )
+                        index_res = search_engine.build_index(
+                            scan_result.files,
+                            repository_info=repo_info,
+                            index_name=repo_id,
+                            persist_dir=paths["indexes"],
+                            use_cache=not rebuild_index,
+                        )
+                        indexed_chunks_count = index_res.total_chunks
+                        warnings.extend(index_res.warnings)
+                        search_mode = "semantic_hybrid"
+                        search_status_message = (
+                            f"Semantic + lexical hybrid search active ({embedder.model_name})."
+                        )
+                    except Exception as emb_exc:
+                        fallback_warn = (
+                            f"Semantic embedding indexing skipped due to error ({emb_exc}); "
+                            "using lightweight BM25 lexical search while preserving all static analysis."
+                        )
+                        warnings.append(fallback_warn)
+                        search_engine = SemanticSearchEngine(
+                            embedder=None,
+                            embedding_config=EmbeddingConfig(model_name="bm25-lexical"),
+                            chunking_config=chunk_cfg,
+                            enable_embeddings=False,
+                        )
+                        search_engine.attach_enrichment(
+                            dependency_graph=graph,
+                            quality_report=quality_report,
+                        )
+                        index_res = search_engine.build_index(
+                            scan_result.files,
+                            repository_info=repo_info,
+                            index_name=repo_id,
+                            persist_dir=paths["indexes"],
+                            use_cache=False,
+                        )
+                        indexed_chunks_count = index_res.total_chunks
+                        search_mode = "lexical_fallback"
+                        search_status_message = fallback_warn
+            except Exception as idx_exc:
+                warnings.append(
+                    f"Search indexing failed ({idx_exc}); core AST, graph, impact, and quality views remain available."
+                )
+                search_mode = "unavailable"
+                search_status_message = f"Search indexing unavailable: {idx_exc}"
+            finally:
+                del graph, quality_report
+                gc.collect()
 
             # Final guard right before marking ready
             self._check_guards(started_mono, cancel_event, owner_id, repo_id)
 
-            fn_count = sum(len(f.functions) for f in batch_parse.files)
-            cls_count = sum(len(f.classes) for f in batch_parse.files)
-            method_count = sum(
-                1
-                for pf in batch_parse.files
-                for fn in pf.functions
-                if fn.method_kind is not None
-            )
-            graph_stats = graph.get_statistics()
             dedup_warnings = list(dict.fromkeys(warnings))
 
             rec.name = repo_info.name or rec.name
@@ -350,11 +468,13 @@ class AnalysisJobManager:
                 methods_count=method_count,
                 graph_nodes=graph_stats.total_nodes,
                 graph_edges=graph_stats.total_edges,
-                circular_dependencies_count=len(quality_report.circular_dependencies),
-                quality_score=quality_report.summary.quality_score,
-                hotspots_count=len(quality_report.architecture_hotspots),
-                indexed_chunks_count=index_res.total_chunks,
-                coverage_status=quality_report.summary.quality_score_status,
+                circular_dependencies_count=circular_count,
+                quality_score=quality_score,
+                hotspots_count=hotspots_count,
+                indexed_chunks_count=indexed_chunks_count,
+                coverage_status=coverage_status,
+                search_mode=search_mode,
+                search_status_message=search_status_message,
             )
             self.store.invalidate_cache(repo_id, owner_id)
             self.store.save_repository(rec)
@@ -366,7 +486,7 @@ class AnalysisJobManager:
                 owner_id,
                 "ready",
                 100,
-                f"Analysis complete: {scan_result.collected_files} files, {index_res.total_chunks} indexed chunks.",
+                f"Analysis complete: {scan_result.collected_files} files, {indexed_chunks_count} indexed chunks ({search_mode}).",
                 job_status="completed",
             )
         except AnalysisJobCancelledError:

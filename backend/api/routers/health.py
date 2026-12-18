@@ -51,8 +51,11 @@ def probe_provider_status(config: APIConfig) -> ProviderStatusResponse:
         allow_remote_llm=config.allow_remote_llm,
         openai_base_url=config.openai_base_url,
         openai_key_configured=key_ok,
-        embedding_model=config.embedding_model,
+        embedding_model=(
+            "bm25-lexical" if config.retrieval_mode == "lexical" else config.embedding_model
+        ),
         embedding_device=config.embedding_device,
+        retrieval_mode=config.retrieval_mode,
         api_auth_enabled=bool(config.api_token),
         model_locked=config.enforce_server_llm,
     )

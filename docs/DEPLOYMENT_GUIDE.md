@@ -29,9 +29,15 @@ Browsers restrict third-party cookies (`SameSite=None`) when a frontend (`https:
 | `MONGODB_URI` | `mongodb://127.0.0.1:27017` | Atlas connection string | MongoDB for `users`, `sessions`, `projects`, `preferences` |
 | `MONGODB_DATABASE` | `codedna` | `codedna` | Target MongoDB database |
 | `SESSION_SECRET` | *(generated at startup)* | Strong random secret | Signs HMAC session token hashes |
-| `STORAGE_ROOT` | `./backend/data` | `/app/data` | Per-user project files, AST/graph/quality JSON, FAISS indexes |
+| `STORAGE_ROOT` | `./backend/data` | `/app/data` | Per-user project files, AST/graph/quality JSON, search indexes |
 | `FRONTEND_DIST_DIR` | *(disabled in Vite dev)* | `/app/frontend_dist` | Compiled React bundle served by FastAPI |
+| `CODEDNA_RETRIEVAL_MODE` | `semantic` | `lexical` | `lexical` (lightweight BM25, zero PyTorch RAM) or `semantic` |
 | `CODEDNA_MAX_CONCURRENT_JOBS` | `2` | `1` | Keeps memory within Render Free 512 MB limit |
+| `CODEDNA_MAX_CACHED_REPOS` | `4` | `1` | Caps in-memory loaded project cache for 512 MB tier |
+| `CODEDNA_STALE_JOB_SECONDS` | `600` | `300` | Marks stalled/interrupted MongoDB jobs cleanly after crash/timeout |
+| `MAX_UPLOAD_SIZE` | `20971520` | `15728640` | Compressed `.zip` upload bound |
+| `MAX_EXTRACTED_SIZE` | `52428800` | `26214400` | Extracted Python source bound |
+| `MAX_ARCHIVE_FILE_COUNT` | `5000` | `2500` | Maximum files accepted per repository |
 | `CODEDNA_DEFAULT_LLM_PROVIDER` | `mock` | `retrieval_only` or `openai_compatible` | Default RAG generation backend |
 | `CODEDNA_ALLOW_REMOTE` | `false` | `false` (`true` for Groq/OpenAI) | Opt-in remote HTTPS LLM inference |
 | `CODEDNA_OPENAI_BASE_URL` | `https://api.openai.com/v1` | `https://api.groq.com/openai/v1` | OpenAI-compatible provider base URL |

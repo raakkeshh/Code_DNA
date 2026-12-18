@@ -66,6 +66,8 @@ export function CodeExplorerPage() {
   const hasImpactCache = Boolean(
     activeRepoId && getImpactCache(activeRepoId, activeRepo?.snapshot_hash || ''),
   );
+  const searchMode = activeRepo?.stats?.search_mode;
+  const isLexicalOnly = searchMode === 'lexical_only' || searchMode === 'lexical_fallback';
 
   const [files, setFiles] = useState<FileItem[]>([]);
   const [searchInput, setSearchInput] = useState('');
@@ -176,7 +178,7 @@ export function CodeExplorerPage() {
     try {
       const res = await apiClient.searchCode(activeRepoId, {
         query: q,
-        mode: 'hybrid',
+        mode: isLexicalOnly ? 'lexical' : 'hybrid',
         top_k: 8,
         exclude_tests: false,
       });
@@ -265,7 +267,11 @@ export function CodeExplorerPage() {
                   setSearchInput(e.target.value);
                   if (!e.target.value.trim()) setSemanticHits(null);
                 }}
-                placeholder="Search files or ask what code does..."
+                placeholder={
+                  isLexicalOnly
+                    ? 'Filter files or search by keywords...'
+                    : 'Search files or ask what code does...'
+                }
                 className="w-full rounded-md border border-border bg-canvas py-1.5 pl-8 pr-2 text-xs text-ink focus:border-accent focus:outline-none"
               />
             </div>
@@ -277,7 +283,11 @@ export function CodeExplorerPage() {
                   disabled={searchingSemantic}
                   className="font-medium text-accent hover:underline disabled:opacity-50"
                 >
-                  {searchingSemantic ? 'Searching codebase...' : 'Search by behavior (Enter)'}
+                  {searchingSemantic
+                    ? 'Searching codebase...'
+                    : isLexicalOnly
+                      ? 'Search by keywords (Enter)'
+                      : 'Search by behavior (Enter)'}
                 </button>
                 {semanticHits !== null && (
                   <button

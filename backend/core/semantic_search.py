@@ -215,15 +215,19 @@ class SemanticSearchEngine:
         chunking_config: ChunkingConfig | None = None,
         search_config: SearchConfig | None = None,
         vector_store: VectorStore | None = None,
+        enable_embeddings: bool = True,
     ) -> None:
         self.embedding_config = embedding_config or EmbeddingConfig()
         self.chunking_config = chunking_config or ChunkingConfig()
         self.search_config = search_config or SearchConfig()
-        self.embedder: EmbedderProtocol = embedder or EmbeddingEngine(
-            config=self.embedding_config
+        self.enable_embeddings = enable_embeddings
+        self.embedder: EmbedderProtocol | None = (
+            embedder
+            if embedder is not None
+            else (EmbeddingEngine(config=self.embedding_config) if enable_embeddings else None)
         )
         self.vector_store = vector_store or VectorStore(
-            prefer_faiss=self.search_config.prefer_faiss
+            prefer_faiss=self.search_config.prefer_faiss if self.embedder is not None else False
         )
         self.lexical_index = BM25CodeIndex()
         self.manifest: IndexManifest | None = None
@@ -258,7 +262,7 @@ class SemanticSearchEngine:
     def _make_pre_embedding_token_counter(self) -> Any:
         """Count tokens with model tokenizer (with prefix + special tokens) or safe fallback."""
         doc_prefix = self.embedding_config.document_prefix
-        count_fn = getattr(self.embedder, "count_tokens", None)
+        count_fn = getattr(self.embedder, "count_tokens", None) if self.embedder is not None else None
 
         def _count(text: str) -> int:
             prepared = f"{doc_prefix}{text}" if doc_prefix else text
@@ -550,117 +554,147 @@ class SemanticSearchEngine:
         )
         limitations: list[str] = []
 
-        if self.vector_store.backend == "numpy" and self.search_config.prefer_faiss:
+        if self.embedder is not None and self.vector_store.backend == "numpy" and self.search_config.prefer_faiss:
             limitations.append(
                 "FAISS is unavailable in this environment; using exact NumPy cosine-similarity fallback."
+            )
+        if self.embedder is None:
+            limitations.append(
+                "Lightweight lexical BM25 indexing enabled; semantic embeddings were skipped to minimize memory usage."
             )
 
         repo_name = repository_info.name if repository_info else index_name
         repo_url = repository_info.url if repository_info else ""
 
-        # Check incremental cache if persist_dir already holds a compatible index
-        cache_by_hash: dict[str, Any] = {}
-        old_hashes: set[str] = set()
-        if use_cache and persist_dir is not None and Path(persist_dir).exists():
-            try:
-                old_store, old_manifest = VectorStore.load(
-                    persist_dir,
-                    expected_model_name=self.embedder.model_name,
-                    prefer_faiss=self.search_config.prefer_faiss,
-                )
-                same_revision = old_manifest.model_revision == self.embedder.model_revision
-                same_chunk_cfg = (
-                    old_manifest.chunking_config == self.chunking_config.to_dict()
-                )
-                current_emb_sig = _embedding_cache_signature(
-                    self.embedding_config,
-                    model_name=self.embedder.model_name,
-                    model_revision=self.embedder.model_revision,
-                )
-                saved_emb_cfg = old_manifest.embedding_config or {}
-                if saved_emb_cfg:
-                    saved_rev = saved_emb_cfg.get("model_revision")
-                    if saved_rev is None:
-                        saved_rev = old_manifest.model_revision
-                    saved_emb_sig = {
-                        "model_name": str(saved_emb_cfg.get("model_name", old_manifest.model_name)),
-                        "model_revision": saved_rev,
-                        "document_prefix": str(saved_emb_cfg.get("document_prefix", "")),
-                        "query_prefix": str(saved_emb_cfg.get("query_prefix", "")),
-                        "max_seq_length": int(saved_emb_cfg.get("max_seq_length", 256)),
-                        "normalize_embeddings": bool(saved_emb_cfg.get("normalize_embeddings", True)),
-                    }
-                    same_emb_cfg = saved_emb_sig == current_emb_sig
-                else:
-                    # Legacy v1.0.0 manifests omitted embedding_config: reuse only when settings match defaults.
-                    default_sig = _embedding_cache_signature(
-                        EmbeddingConfig(
-                            model_name=self.embedder.model_name,
-                            model_revision=self.embedder.model_revision,
-                        ),
+        if self.embedder is None:
+            self.vector_store.build(chunks, None, expected_dimension=0)
+            self.lexical_index.build(chunks)
+            empty_dim = 0
+            status = (
+                "partial"
+                if (not chunks or chunk_batch.is_partial)
+                else "success"
+            )
+            if not chunks:
+                warnings.append("No indexable Python code chunks were found.")
+            model_name_out = "bm25-lexical"
+            model_rev_out: str | None = None
+            emb_cfg_out: dict[str, Any] = {"retrieval_mode": "lexical"}
+            reused_count = 0
+            newly_embedded = 0
+            removed_chunks = 0
+        else:
+            # Check incremental cache if persist_dir already holds a compatible index
+            cache_by_hash: dict[str, Any] = {}
+            old_hashes: set[str] = set()
+            if use_cache and persist_dir is not None and Path(persist_dir).exists():
+                try:
+                    old_store, old_manifest = VectorStore.load(
+                        persist_dir,
+                        expected_model_name=self.embedder.model_name,
+                        prefer_faiss=self.search_config.prefer_faiss,
+                    )
+                    same_revision = old_manifest.model_revision == self.embedder.model_revision
+                    same_chunk_cfg = (
+                        old_manifest.chunking_config == self.chunking_config.to_dict()
+                    )
+                    current_emb_sig = _embedding_cache_signature(
+                        self.embedding_config,
                         model_name=self.embedder.model_name,
                         model_revision=self.embedder.model_revision,
                     )
-                    same_emb_cfg = current_emb_sig == default_sig
+                    saved_emb_cfg = old_manifest.embedding_config or {}
+                    if saved_emb_cfg:
+                        saved_rev = saved_emb_cfg.get("model_revision")
+                        if saved_rev is None:
+                            saved_rev = old_manifest.model_revision
+                        saved_emb_sig = {
+                            "model_name": str(saved_emb_cfg.get("model_name", old_manifest.model_name)),
+                            "model_revision": saved_rev,
+                            "document_prefix": str(saved_emb_cfg.get("document_prefix", "")),
+                            "query_prefix": str(saved_emb_cfg.get("query_prefix", "")),
+                            "max_seq_length": int(saved_emb_cfg.get("max_seq_length", 256)),
+                            "normalize_embeddings": bool(saved_emb_cfg.get("normalize_embeddings", True)),
+                        }
+                        same_emb_cfg = saved_emb_sig == current_emb_sig
+                    else:
+                        # Legacy v1.0.0 manifests omitted embedding_config: reuse only when settings match defaults.
+                        default_sig = _embedding_cache_signature(
+                            EmbeddingConfig(
+                                model_name=self.embedder.model_name,
+                                model_revision=self.embedder.model_revision,
+                            ),
+                            model_name=self.embedder.model_name,
+                            model_revision=self.embedder.model_revision,
+                        )
+                        same_emb_cfg = current_emb_sig == default_sig
 
-                if same_revision and same_chunk_cfg and same_emb_cfg:
-                    for idx, old_chunk in enumerate(old_store.chunks):
-                        if old_chunk.content_hash:
-                            cache_by_hash[old_chunk.content_hash] = old_store.embeddings[idx]
-                            old_hashes.add(old_chunk.content_hash)
-                else:
+                    if same_revision and same_chunk_cfg and same_emb_cfg:
+                        for idx, old_chunk in enumerate(old_store.chunks):
+                            if old_chunk.content_hash and old_store.embeddings is not None:
+                                cache_by_hash[old_chunk.content_hash] = old_store.embeddings[idx]
+                                old_hashes.add(old_chunk.content_hash)
+                    else:
+                        warnings.append(
+                            "Existing index configuration, embedding settings, or model revision changed; rebuilding embeddings."
+                        )
+                except (IndexNotFoundError, IndexCorruptedError, IndexIncompatibleError) as exc:
                     warnings.append(
-                        "Existing index configuration, embedding settings, or model revision changed; rebuilding embeddings."
+                        f"Existing index cache ignored ({exc}); rebuilding embeddings."
                     )
-            except (IndexNotFoundError, IndexCorruptedError, IndexIncompatibleError) as exc:
-                warnings.append(
-                    f"Existing index cache ignored ({exc}); rebuilding embeddings."
-                )
 
-        new_hashes = {c.content_hash for c in chunks if c.content_hash}
-        removed_chunks = len(old_hashes - new_hashes) if old_hashes else 0
+            new_hashes = {c.content_hash for c in chunks if c.content_hash}
+            removed_chunks = len(old_hashes - new_hashes) if old_hashes else 0
 
-        reused_count = 0
-        to_embed_indices: list[int] = []
-        to_embed_texts: list[str] = []
-        cached_vectors: dict[int, Any] = {}
+            reused_count = 0
+            to_embed_indices: list[int] = []
+            to_embed_texts: list[str] = []
+            cached_vectors: dict[int, Any] = {}
 
-        for idx, chunk in enumerate(chunks):
-            cached = cache_by_hash.get(chunk.content_hash)
-            if cached is not None:
-                cached_vectors[idx] = cached
-                reused_count += 1
+            for idx, chunk in enumerate(chunks):
+                cached = cache_by_hash.get(chunk.content_hash)
+                if cached is not None:
+                    cached_vectors[idx] = cached
+                    reused_count += 1
+                else:
+                    to_embed_indices.append(idx)
+                    to_embed_texts.append(chunk.embedding_text)
+
+            newly_embedded = len(to_embed_texts)
+            if not chunks:
+                import numpy as np
+
+                empty_dim = 0
+                self.vector_store.build([], np.empty((0, 0), dtype=np.float32))
+                self.lexical_index.build([])
+                warnings.append("No indexable Python code chunks were found.")
+                status = "partial"
             else:
-                to_embed_indices.append(idx)
-                to_embed_texts.append(chunk.embedding_text)
+                import numpy as np
 
-        newly_embedded = len(to_embed_texts)
-        if not chunks:
-            empty_dim = 0
-            self.vector_store.build([], np.empty((0, 0), dtype=np.float32))
-            self.lexical_index.build([])
-            warnings.append("No indexable Python code chunks were found.")
-            status = "partial"
-        else:
-            if to_embed_texts:
-                new_vecs = self.embedder.embed_documents(to_embed_texts)
-                dim = int(new_vecs.shape[1])
-                all_vecs = np.empty((len(chunks), dim), dtype=np.float32)
-                for pos, vec in cached_vectors.items():
-                    all_vecs[pos] = vec
-                for out_pos, orig_idx in enumerate(to_embed_indices):
-                    all_vecs[orig_idx] = new_vecs[out_pos]
-            else:
-                first_vec = next(iter(cached_vectors.values()))
-                dim = int(first_vec.shape[0])
-                all_vecs = np.stack(
-                    [cached_vectors[i] for i in range(len(chunks))], axis=0
-                ).astype(np.float32)
+                if to_embed_texts:
+                    new_vecs = self.embedder.embed_documents(to_embed_texts)
+                    dim = int(new_vecs.shape[1])
+                    all_vecs = np.empty((len(chunks), dim), dtype=np.float32)
+                    for pos, vec in cached_vectors.items():
+                        all_vecs[pos] = vec
+                    for out_pos, orig_idx in enumerate(to_embed_indices):
+                        all_vecs[orig_idx] = new_vecs[out_pos]
+                else:
+                    first_vec = next(iter(cached_vectors.values()))
+                    dim = int(first_vec.shape[0])
+                    all_vecs = np.stack(
+                        [cached_vectors[i] for i in range(len(chunks))], axis=0
+                    ).astype(np.float32)
 
-            self.vector_store.build(chunks, all_vecs, expected_dimension=dim)
-            self.lexical_index.build(chunks)
-            empty_dim = self.vector_store.dimension
-            status = "partial" if chunk_batch.is_partial else "success"
+                self.vector_store.build(chunks, all_vecs, expected_dimension=dim)
+                self.lexical_index.build(chunks)
+                empty_dim = self.vector_store.dimension
+                status = "partial" if chunk_batch.is_partial else "success"
+
+            model_name_out = self.embedder.model_name
+            model_rev_out = self.embedder.model_revision
+            emb_cfg_out = self.embedding_config.to_dict()
 
         saved_dir_str: str | None = None
         if persist_dir is not None:
@@ -672,10 +706,10 @@ class SemanticSearchEngine:
                 snapshot_id=chunk_batch.snapshot_id,
                 source_snapshot_hash=chunk_batch.source_snapshot_hash,
                 commit_sha=chunk_batch.commit_sha,
-                model_name=self.embedder.model_name,
-                model_revision=self.embedder.model_revision,
+                model_name=model_name_out,
+                model_revision=model_rev_out,
                 chunking_config=self.chunking_config.to_dict(),
-                embedding_config=self.embedding_config.to_dict(),
+                embedding_config=emb_cfg_out,
             )
             saved_dir_str = str(persist_path)
         else:
@@ -686,10 +720,10 @@ class SemanticSearchEngine:
                 snapshot_id=chunk_batch.snapshot_id,
                 source_snapshot_hash=chunk_batch.source_snapshot_hash,
                 commit_sha=chunk_batch.commit_sha,
-                model_name=self.embedder.model_name,
-                model_revision=self.embedder.model_revision,
+                model_name=model_name_out,
+                model_revision=model_rev_out,
                 embedding_dimension=empty_dim,
-                embedding_config=self.embedding_config.to_dict(),
+                embedding_config=emb_cfg_out,
                 chunking_config=self.chunking_config.to_dict(),
                 chunk_count=len(chunks),
                 index_backend=self.vector_store.backend,
@@ -701,7 +735,7 @@ class SemanticSearchEngine:
             index_name=index_name,
             index_dir=saved_dir_str,
             index_backend=self.vector_store.backend,
-            model_name=self.embedder.model_name,
+            model_name=model_name_out,
             embedding_dimension=empty_dim,
             total_chunks=len(chunks),
             cached_chunks_reused=reused_count,
@@ -721,6 +755,7 @@ class SemanticSearchEngine:
         embedder: EmbedderProtocol | None = None,
         embedding_config: EmbeddingConfig | None = None,
         search_config: SearchConfig | None = None,
+        enable_embeddings: bool = True,
     ) -> SemanticSearchEngine:
         """Load a persisted search index safely and rebuild its BM25 index."""
         index_dir = resolve_index_dir(index_name, index_root=index_root)
@@ -735,6 +770,18 @@ class SemanticSearchEngine:
             expected_model_name=expected_model,
             prefer_faiss=s_cfg.prefer_faiss,
         )
+        if manifest.index_backend == "lexical":
+            engine = cls(
+                embedder=None,
+                embedding_config=EmbeddingConfig(model_name="bm25-lexical"),
+                search_config=s_cfg,
+                vector_store=store,
+                enable_embeddings=False,
+            )
+            engine.manifest = manifest
+            engine.lexical_index.build(store.chunks)
+            return engine
+
         if embedding_config is not None:
             e_cfg = embedding_config
             active_sig = _embedding_cache_signature(
@@ -785,10 +832,11 @@ class SemanticSearchEngine:
                 model_revision=manifest.model_revision,
             )
         engine = cls(
-            embedder=embedder,
+            embedder=embedder if enable_embeddings else None,
             embedding_config=e_cfg,
             search_config=s_cfg,
             vector_store=store,
+            enable_embeddings=enable_embeddings,
         )
         engine.manifest = manifest
         engine.lexical_index.build(store.chunks)
@@ -902,14 +950,26 @@ class SemanticSearchEngine:
         warnings: list[str] = []
         limitations: list[str] = []
 
-        if self.vector_store.backend == "numpy" and self.search_config.prefer_faiss:
+        lexical_only_index = (
+            self.vector_store.backend == "lexical"
+            or self.embedder is None
+            or self.vector_store.embeddings is None
+        )
+        effective_mode = sq.mode
+        if lexical_only_index and sq.mode in ("semantic", "hybrid"):
+            effective_mode = "lexical"
+            limitations.append(
+                "Lexical BM25 retrieval active (semantic embeddings are disabled or unavailable; semantic similarity scores are omitted)."
+            )
+
+        if not lexical_only_index and self.vector_store.backend == "numpy" and self.search_config.prefer_faiss:
             limitations.append(
                 "Exact NumPy cosine similarity fallback active (FAISS unavailable)."
             )
 
         q_vec = (
             self.embedder.embed_query(sq.query)
-            if sq.mode in ("semantic", "hybrid")
+            if effective_mode in ("semantic", "hybrid") and self.embedder is not None
             else None
         )
 
@@ -919,7 +979,7 @@ class SemanticSearchEngine:
             sem_pairs: list[tuple[int, float]] = []
             lex_pairs: list[tuple[int, float]] = []
 
-            if sq.mode in ("semantic", "hybrid") and q_vec is not None:
+            if effective_mode in ("semantic", "hybrid") and q_vec is not None:
                 raw_sem = self.vector_store.search(
                     q_vec,
                     top_k=probe_k,
@@ -930,7 +990,7 @@ class SemanticSearchEngine:
                 else:
                     sem_pairs = raw_sem
 
-            if sq.mode in ("lexical", "hybrid"):
+            if effective_mode in ("lexical", "hybrid"):
                 lex_pairs = self.lexical_index.search(
                     sq.query,
                     top_k=probe_k,
@@ -943,9 +1003,9 @@ class SemanticSearchEngine:
             lex_score_map = {idx: score for idx, score in lex_pairs}
 
             ranked_indices: list[tuple[int, float]] = []
-            if sq.mode == "semantic":
+            if effective_mode == "semantic":
                 ranked_indices = list(sem_pairs)
-            elif sq.mode == "lexical":
+            elif effective_mode == "lexical":
                 ranked_indices = list(lex_pairs)
             else:
                 rrf_k = self.search_config.rrf_k
@@ -1010,7 +1070,7 @@ class SemanticSearchEngine:
             lex_r = lex_rank_map.get(idx)
 
             explanation = self._build_explanation(
-                mode=sq.mode,
+                mode=effective_mode,
                 chunk=chunk,
                 sem_score=sem_s,
                 sem_rank=sem_r,
@@ -1047,7 +1107,7 @@ class SemanticSearchEngine:
             schema_version="1.0.0",
             status="success",
             query=sq.query,
-            search_mode=sq.mode,
+            search_mode=effective_mode,
             index_backend=self.vector_store.backend,
             repository=repo_meta,
             top_k=sq.top_k,

@@ -221,6 +221,18 @@ export const apiClient = {
       body: JSON.stringify({ rebuild_index: rebuildIndex }),
     }),
 
+  reuploadArchive: (repoId: string, file: File) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    return apiFetch<{ repository: RepositoryRecord; job: JobRecord }>(
+      `/repositories/${encodeURIComponent(repoId)}/reupload`,
+      {
+        method: 'POST',
+        body: formData,
+      },
+    );
+  },
+
   deleteRepository: (repoId: string) =>
     apiFetch<{ status: string; repo_id: string }>(`/repositories/${encodeURIComponent(repoId)}`, {
       method: 'DELETE',

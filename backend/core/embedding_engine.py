@@ -224,20 +224,27 @@ class EmbeddingEngine:
 
         model = self.load_model()
         prefix = self.config.document_prefix
-        prepared = [f"{prefix}{t}" if prefix else t for t in texts]
+        batch_sz = max(1, min(16, int(self.config.batch_size)))
+        window_sz = max(batch_sz * 2, 32)
+        parts: list[Any] = []
 
         try:
-            raw = model.encode(
-                prepared,
-                batch_size=self.config.batch_size,
-                convert_to_numpy=True,
-                normalize_embeddings=False,
-                show_progress_bar=False,
-            )
+            for start in range(0, len(texts), window_sz):
+                batch_texts = texts[start : start + window_sz]
+                prepared = [f"{prefix}{t}" if prefix else t for t in batch_texts]
+                raw = model.encode(
+                    prepared,
+                    batch_size=batch_sz,
+                    convert_to_numpy=True,
+                    normalize_embeddings=False,
+                    show_progress_bar=False,
+                )
+                parts.append(np.asarray(raw, dtype=np.float32))
+                del prepared, raw
         except Exception as exc:
             raise EmbeddingModelError(f"Document embedding generation failed: {exc}") from exc
 
-        arr = np.asarray(raw, dtype=np.float32)
+        arr = np.vstack(parts).astype(np.float32, copy=False) if len(parts) > 1 else parts[0]
         if self.config.normalize_embeddings:
             return normalize_vectors(arr, allow_zero_norm=True)
         return arr

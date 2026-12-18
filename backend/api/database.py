@@ -50,6 +50,10 @@ class MongoDatabaseManager:
     def preferences(self) -> Collection:
         return self._db["preferences"]
 
+    @property
+    def jobs(self) -> Collection:
+        return self._db["jobs"]
+
     def ensure_indexes(self) -> bool:
         """Create required unique and TTL indexes idempotently."""
         if self._indexes_ensured:
@@ -80,6 +84,13 @@ class MongoDatabaseManager:
             self.preferences.create_index(
                 [("user_id", ASCENDING)], unique=True, name="uniq_pref_user_id"
             )
+
+            self.jobs.create_index([("job_id", ASCENDING)], unique=True, name="uniq_job_id")
+            self.jobs.create_index(
+                [("owner_id", ASCENDING), ("repo_id", ASCENDING), ("created_at", DESCENDING)],
+                name="idx_job_owner_repo_created",
+            )
+            self.jobs.create_index([("status", ASCENDING)], name="idx_job_status")
             self._indexes_ensured = True
             return True
         except PyMongoError:

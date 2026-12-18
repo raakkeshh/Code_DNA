@@ -24,6 +24,7 @@ class ProviderStatusResponse(BaseModel):
     openai_key_configured: bool
     embedding_model: str
     embedding_device: str
+    retrieval_mode: str = "semantic"
     api_auth_enabled: bool
     model_locked: bool = False
 
@@ -107,6 +108,8 @@ class RepositoryStatsSummary(BaseModel):
     hotspots_count: int = 0
     indexed_chunks_count: int = 0
     coverage_status: str = "unavailable"
+    search_mode: str = "semantic_hybrid"
+    search_status_message: str | None = None
 
 
 class RepositoryRecord(BaseModel):
@@ -118,6 +121,9 @@ class RepositoryRecord(BaseModel):
     url: str = ""
     storage_reference: str = ""
     status: Literal["registered", "analyzing", "ready", "failed", "deleting"] = "registered"
+    artifacts_available: bool = True
+    source_available: bool = True
+    recovery_action: Literal["none", "reanalyze_github", "reupload_zip"] = "none"
     snapshot_hash: str = ""
     commit_sha: str | None = None
     branch: str | None = None
@@ -159,6 +165,8 @@ class JobRecord(BaseModel):
     stage_history: list[JobStageProgress] = Field(default_factory=list)
     created_at: str
     started_at: str | None = None
+    updated_at: str | None = None
+    heartbeat_at: str | None = None
     finished_at: str | None = None
     error: str | None = None
     warnings: list[str] = Field(default_factory=list)

@@ -113,11 +113,6 @@ def ask_rag_assistant(
 
     rate_limiter.check(request, bucket_prefix="rag")
     _rec, parse_result, graph, quality_report, search_engine = store.load_artifacts(repo_id, owner_id)
-    if search_engine is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Search index is unavailable for repository '{repo_id}'.",
-        )
 
     eff_base_url: str | None = None
     if eff_provider == "ollama":
@@ -187,11 +182,6 @@ def stream_ask_rag_assistant(
 
     rate_limiter.check(request, bucket_prefix="rag")
     _rec, parse_result, graph, quality_report, search_engine = store.load_artifacts(repo_id, owner_id)
-    if search_engine is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Search index is unavailable for repository '{repo_id}'.",
-        )
 
     eff_base_url: str | None = None
     if eff_provider == "ollama":

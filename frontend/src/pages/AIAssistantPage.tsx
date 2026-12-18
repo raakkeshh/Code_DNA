@@ -173,10 +173,13 @@ export function AIAssistantPage() {
     setLastSubmitted(trimmed);
 
     try {
+      const sMode = activeRepo.stats?.search_mode;
+      const isLexical = sMode === 'lexical_only' || sMode === 'lexical_fallback';
       const res = await apiClient.askAssistant(
         reqRepoId,
         {
           question: trimmed,
+          search_mode: isLexical ? 'lexical' : 'hybrid',
           use_history: true,
         },
         controller.signal,
@@ -260,6 +263,10 @@ export function AIAssistantPage() {
           <h1 className="text-2xl font-semibold tracking-tight text-ink">Ask CodeDNA</h1>
           <p className="mt-1 text-sm text-muted">
             Ask questions about <span className="font-medium text-ink">{activeRepo.name}</span> backed by source citations.
+            {(activeRepo.stats?.search_mode === 'lexical_only' ||
+              activeRepo.stats?.search_mode === 'lexical_fallback') && (
+              <span className="ml-2 text-xs text-muted">(Lexical BM25 retrieval active)</span>
+            )}
           </p>
         </div>
 

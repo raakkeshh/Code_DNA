@@ -35,6 +35,7 @@ export function RepositoriesPage() {
     activeRepoId,
     activeJob,
     loadingRepos,
+    jobError,
     setActiveRepoId,
     refreshRepositories,
     trackJob,
@@ -349,6 +350,12 @@ export function RepositoriesPage() {
         </div>
       )}
 
+      {!feedback && jobError && (
+        <div className="rounded-md border border-[#E8C4C1] bg-[#FBF0EF] px-4 py-3 text-xs font-medium text-danger">
+          {jobError}
+        </div>
+      )}
+
       {/* Single understandable progress indicator for active analysis */}
       {activeJob && (activeJob.status === 'queued' || activeJob.status === 'running') && (
         <section className="rounded-lg border border-border bg-surface p-5">
@@ -439,6 +446,41 @@ export function RepositoriesPage() {
                       </td>
                       <td className="px-5 py-3.5 text-right">
                         <div className="relative inline-flex items-center gap-2">
+                          {(repo.status === 'failed' || (repo.status === 'ready' && repo.artifacts_available === false)) && (
+                            repo.recovery_action === 'reupload_zip' ? (
+                              <label className="cursor-pointer rounded-md border border-accent bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover">
+                                <span>Re-upload ZIP</span>
+                                <input
+                                  type="file"
+                                  accept=".zip,application/zip"
+                                  className="hidden"
+                                  onChange={async (e) => {
+                                    const file = e.target.files?.[0];
+                                    if (!file) return;
+                                    try {
+                                      const res = await apiClient.reuploadArchive(repo.repo_id, file);
+                                      clearImpactCacheForRepo(repo.repo_id);
+                                      trackJob(res.job);
+                                      await refreshRepositories();
+                                    } catch (err) {
+                                      setFeedback({
+                                        tone: 'error',
+                                        text: err instanceof Error ? err.message : 'Unable to re-upload ZIP.',
+                                      });
+                                    }
+                                  }}
+                                />
+                              </label>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleReanalyze(repo.repo_id)}
+                                className="rounded-md border border-accent bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover"
+                              >
+                                {repo.status === 'ready' ? 'Restore' : 'Retry'}
+                              </button>
+                            )
+                          )}
                           <button
                             type="button"
                             onClick={() => handleOpenProject(repo.repo_id)}

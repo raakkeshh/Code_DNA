@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Activity, ArrowRight, Code2, Loader2, MessageSquare } from 'lucide-react';
+import { Activity, ArrowRight, Code2, Loader2, MessageSquare, RefreshCw } from 'lucide-react';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { apiClient } from '../api/client';
 import { OnboardingView } from '../components/OnboardingView';
@@ -18,13 +18,25 @@ function describeHealthScore(score: number | null): { label: string; tone: 'succ
 }
 
 export function OverviewPage() {
-  const { activeRepoId, activeRepo, activeJob, loadingRepos } = useWorkspace();
+  const {
+    activeRepoId,
+    activeRepo,
+    activeJob,
+    loadingRepos,
+    jobError,
+    retryAnalysis,
+    trackJob,
+    refreshRepositories,
+  } = useWorkspace();
   const [data, setData] = useState<OverviewResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
+  const [reuploading, setReuploading] = useState(false);
+  const [recoveryErr, setRecoveryErr] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!activeRepoId || activeRepo?.status !== 'ready') {
+    if (!activeRepoId || activeRepo?.status !== 'ready' || activeRepo?.artifacts_available === false) {
       setData(null);
       return;
     }
@@ -55,7 +67,71 @@ export function OverviewPage() {
     return <OnboardingView />;
   }
 
+  const handleRetryAction = async () => {
+    if (!activeRepo || retrying) return;
+    setRetrying(true);
+    setRecoveryErr(null);
+    try {
+      await retryAnalysis(activeRepo.repo_id);
+    } catch (err) {
+      setRecoveryErr(err instanceof Error ? err.message : 'Unable to start analysis.');
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  const handleReuploadZip = async (file: File | null) => {
+    if (!activeRepo || !file || reuploading) return;
+    if (!file.name.toLowerCase().endsWith('.zip')) {
+      setRecoveryErr('Only .zip archives are supported.');
+      return;
+    }
+    setReuploading(true);
+    setRecoveryErr(null);
+    try {
+      const res = await apiClient.reuploadArchive(activeRepo.repo_id, file);
+      trackJob(res.job);
+      await refreshRepositories();
+    } catch (err) {
+      setRecoveryErr(err instanceof Error ? err.message : 'Unable to re-upload ZIP archive.');
+    } finally {
+      setReuploading(false);
+    }
+  };
+
   if (activeRepo.status === 'analyzing' || activeRepo.status === 'registered') {
+    if (jobError) {
+      return (
+        <div className="mx-auto max-w-xl py-8">
+          <ErrorState
+            title={`Analysis interrupted for ${activeRepo.name}`}
+            message={recoveryErr || jobError}
+            action={
+              <div className="flex flex-wrap items-center gap-2">
+                {activeRepo.recovery_action !== 'reupload_zip' && (
+                  <button
+                    type="button"
+                    disabled={retrying}
+                    onClick={() => void handleRetryAction()}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-accent bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>{retrying ? 'Retrying...' : 'Retry Analysis'}</span>
+                  </button>
+                )}
+                <Link
+                  to="/repositories"
+                  className="inline-flex items-center rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-ink hover:bg-subtle"
+                >
+                  Open Projects
+                </Link>
+              </div>
+            }
+          />
+        </div>
+      );
+    }
+
     const pct =
       activeJob && activeJob.repo_id === activeRepo.repo_id ? activeJob.progress_percent : 15;
     const stageText =
@@ -89,18 +165,97 @@ export function OverviewPage() {
   }
 
   if (activeRepo.status === 'failed') {
+    const needsReupload = activeRepo.recovery_action === 'reupload_zip';
+    return (
+      <div className="mx-auto max-w-xl py-8 space-y-3">
+        <ErrorState
+          title={`Analysis failed for ${activeRepo.name}`}
+          message={
+            recoveryErr ||
+            activeRepo.error_message ||
+            jobError ||
+            'The repository could not be analyzed.'
+          }
+          action={
+            <div className="flex flex-wrap items-center gap-2">
+              {needsReupload ? (
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-accent bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover">
+                  <span>{reuploading ? 'Uploading...' : 'Re-upload .zip Archive'}</span>
+                  <input
+                    type="file"
+                    accept=".zip,application/zip"
+                    className="hidden"
+                    disabled={reuploading}
+                    onChange={(e) => void handleReuploadZip(e.target.files?.[0] || null)}
+                  />
+                </label>
+              ) : (
+                <button
+                  type="button"
+                  disabled={retrying}
+                  onClick={() => void handleRetryAction()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-accent bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>{retrying ? 'Retrying...' : 'Retry Analysis'}</span>
+                </button>
+              )}
+              <Link
+                to="/repositories"
+                className="inline-flex items-center rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-ink hover:bg-subtle"
+              >
+                Open Projects
+              </Link>
+            </div>
+          }
+        />
+      </div>
+    );
+  }
+
+  if (activeRepo.status === 'ready' && activeRepo.artifacts_available === false) {
+    const isGitHub = activeRepo.source_type === 'github';
     return (
       <div className="mx-auto max-w-xl py-8">
         <ErrorState
-          title={`Analysis failed for ${activeRepo.name}`}
-          message={activeRepo.error_message || 'The repository could not be analyzed.'}
+          title={`Local files cleared for ${activeRepo.name}`}
+          message={
+            recoveryErr ||
+            (isGitHub
+              ? 'This instance uses ephemeral local storage and restarted. Restore and reanalyze the repository directly from its GitHub URL.'
+              : 'This instance uses ephemeral local storage and restarted. Uploaded ZIP files cannot be recovered automatically; please re-upload your .zip archive to reanalyze.')
+          }
           action={
-            <Link
-              to="/repositories"
-              className="inline-flex items-center rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-ink hover:bg-subtle"
-            >
-              Open Projects
-            </Link>
+            <div className="flex flex-wrap items-center gap-2">
+              {isGitHub ? (
+                <button
+                  type="button"
+                  disabled={retrying}
+                  onClick={() => void handleRetryAction()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-accent bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>{retrying ? 'Restoring...' : 'Restore & Reanalyze'}</span>
+                </button>
+              ) : (
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-accent bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover">
+                  <span>{reuploading ? 'Uploading...' : 'Re-upload .zip Archive'}</span>
+                  <input
+                    type="file"
+                    accept=".zip,application/zip"
+                    className="hidden"
+                    disabled={reuploading}
+                    onChange={(e) => void handleReuploadZip(e.target.files?.[0] || null)}
+                  />
+                </label>
+              )}
+              <Link
+                to="/repositories"
+                className="inline-flex items-center rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-ink hover:bg-subtle"
+              >
+                Open Projects
+              </Link>
+            </div>
           }
         />
       </div>
@@ -109,7 +264,7 @@ export function OverviewPage() {
 
   if (loading) return <LoadingState message="Preparing project overview..." />;
   if (error) return <ErrorState message={error} />;
-  if (!data) return null;
+  if (!data || !data.repository) return null;
 
   const { stats } = data.repository;
   const health = describeHealthScore(stats.quality_score);
@@ -122,7 +277,7 @@ export function OverviewPage() {
       {/* Project Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <h1 className="text-2xl font-semibold tracking-tight text-ink">
               {data.repository.name}
             </h1>
@@ -130,6 +285,20 @@ export function OverviewPage() {
               tone={toneForSeverity(data.repository.status)}
               label={humanizeRepoStatus(data.repository.status)}
             />
+            {stats.search_mode && (
+              <span
+                title={stats.search_status_message || undefined}
+                className="rounded border border-border bg-canvas px-2 py-0.5 text-[11px] font-medium text-muted"
+              >
+                {stats.search_mode === 'lexical_only'
+                  ? 'Search: Lexical BM25'
+                  : stats.search_mode === 'lexical_fallback'
+                    ? 'Search: Lexical Fallback'
+                    : stats.search_mode === 'unavailable'
+                      ? 'Search Index Unavailable'
+                      : 'Search: Hybrid'}
+              </span>
+            )}
           </div>
           <p className="mt-1 text-sm text-muted">
             Project health, prioritized risks, and recommended next steps.

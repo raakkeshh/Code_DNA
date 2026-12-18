@@ -65,6 +65,9 @@ class APIConfig:
     max_file_bytes: int = 1 * 1024 * 1024  # 1 MiB individual file limit
     max_concurrent_jobs: int = 2
     job_timeout_seconds: int = 300
+    stale_job_seconds: int = 600
+    max_cached_repos: int = 2
+    retrieval_mode: str = "semantic"
     rate_limit_expensive_per_min: int = 30
     rate_limit_auth_per_min: int = 15
     default_llm_provider: str = "mock"
@@ -164,6 +167,17 @@ class APIConfig:
             else (raw_provider == "openai_compatible")
         )
 
+        raw_retrieval = (_get("CODEDNA_RETRIEVAL_MODE", "RETRIEVAL_MODE") or "").strip().lower()
+        if raw_retrieval in ("lexical", "bm25", "lightweight"):
+            retrieval_mode = "lexical"
+        elif raw_retrieval in ("semantic", "hybrid", "sentence_transformer", "embeddings"):
+            retrieval_mode = "semantic"
+        else:
+            retrieval_mode = "lexical" if is_prod else "semantic"
+
+        job_timeout = _parse_int(_get("CODEDNA_JOB_TIMEOUT_SECONDS"), 300)
+        stale_default = max(180, job_timeout + 60)
+
         return cls(
             storage_dir=storage_path,
             cors_origins=cors_list,
@@ -190,7 +204,12 @@ class APIConfig:
             max_concurrent_jobs=_parse_int(
                 _get("CODEDNA_MAX_CONCURRENT_JOBS"), 1 if is_prod else 2
             ),
-            job_timeout_seconds=_parse_int(_get("CODEDNA_JOB_TIMEOUT_SECONDS"), 300),
+            job_timeout_seconds=job_timeout,
+            stale_job_seconds=_parse_int(_get("CODEDNA_STALE_JOB_SECONDS"), stale_default),
+            max_cached_repos=_parse_int(
+                _get("CODEDNA_MAX_CACHED_REPOS"), 1 if is_prod else 4
+            ),
+            retrieval_mode=retrieval_mode,
             rate_limit_expensive_per_min=_parse_int(
                 _get("CODEDNA_RATE_LIMIT_EXPENSIVE_PER_MIN"), 30
             ),

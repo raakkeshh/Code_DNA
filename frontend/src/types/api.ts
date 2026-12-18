@@ -33,15 +33,22 @@ export interface RepositoryStatsSummary {
   hotspots_count: number;
   indexed_chunks_count: number;
   coverage_status: string;
+  search_mode?: string;
+  search_status_message?: string | null;
 }
 
 export interface RepositoryRecord {
   repo_id: string;
+  owner_id?: string;
   name: string;
   owner: string;
   source_type: 'github' | 'archive' | 'sample';
   url: string;
-  status: 'registered' | 'analyzing' | 'ready' | 'failed';
+  storage_reference?: string;
+  status: 'registered' | 'analyzing' | 'ready' | 'failed' | 'deleting';
+  artifacts_available?: boolean;
+  source_available?: boolean;
+  recovery_action?: 'none' | 'reanalyze_github' | 'reupload_zip';
   snapshot_hash: string;
   commit_sha: string | null;
   branch: string | null;
@@ -78,6 +85,8 @@ export interface JobRecord {
   stage_history: JobStageProgress[];
   created_at: string;
   started_at: string | null;
+  updated_at?: string | null;
+  heartbeat_at?: string | null;
   finished_at: string | null;
   error: string | null;
   warnings: string[];
@@ -455,5 +464,6 @@ export interface ProviderStatus {
   openai_key_configured: boolean;
   embedding_model: string;
   embedding_device: string;
+  retrieval_mode?: string;
   api_auth_enabled: boolean;
 }

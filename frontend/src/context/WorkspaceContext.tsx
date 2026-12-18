@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { apiClient } from '../api/client';
+import { ApiError, apiClient } from '../api/client';
 import type {
   ImpactResponse,
   JobRecord,
@@ -46,10 +46,13 @@ interface WorkspaceContextValue {
   providerStatus: ProviderStatus | null;
   loadingRepos: boolean;
   repoError: string | null;
+  jobError: string | null;
   setActiveRepoId: (repoId: string) => void;
   refreshRepositories: () => Promise<void>;
   refreshProviderStatus: () => Promise<void>;
   trackJob: (job: JobRecord | null) => void;
+  clearJobError: () => void;
+  retryAnalysis: (repoId: string) => Promise<void>;
   getImpactCache: (repoId: string, snapshotHash: string) => ImpactCacheEntry | null;
   saveImpactCache: (entry: Omit<ImpactCacheEntry, 'userId' | 'createdAt' | 'expiresAt'>) => void;
   updateImpactCacheUI: (
@@ -82,10 +85,24 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [loadingRepos, setLoadingRepos] = useState<boolean>(false);
   const [loadedForUserId, setLoadedForUserId] = useState<string>('');
   const [repoError, setRepoError] = useState<string | null>(null);
+  const [jobError, setJobError] = useState<string | null>(null);
 
   // In-memory sensitive analysis & assistant chat caches keyed by `${userId}::${repoId}`
   const impactCacheRef = useRef<Map<string, ImpactCacheEntry>>(new Map());
   const chatCacheRef = useRef<Map<string, ChatCacheEntry>>(new Map());
+  const probedJobIdsRef = useRef<Set<string>>(new Set());
+
+  const trackJob = useCallback((job: JobRecord | null) => {
+    setJobError(null);
+    if (job) {
+      probedJobIdsRef.current.delete(job.job_id);
+    }
+    setActiveJob(job);
+  }, []);
+
+  const clearJobError = useCallback(() => {
+    setJobError(null);
+  }, []);
 
   const clearAllChatCaches = useCallback(() => {
     chatCacheRef.current.clear();
@@ -294,7 +311,9 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       setActiveJob(null);
       setProviderStatus(null);
       setRepoError(null);
+      setJobError(null);
       setLoadingRepos(false);
+      probedJobIdsRef.current.clear();
       clearAllImpactCaches();
       return;
     }
@@ -308,27 +327,136 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     void refreshProviderStatus();
   }, [userId, refreshRepositories, refreshProviderStatus, clearAllImpactCaches]);
 
-  // Poll any active background job cleanly until completion or failure
+  const retryAnalysis = useCallback(
+    async (repoId: string) => {
+      setJobError(null);
+      clearImpactCacheForRepo(repoId);
+      const job = await apiClient.triggerAnalysis(repoId, true);
+      trackJob(job);
+      await refreshRepositories();
+    },
+    [clearImpactCacheForRepo, refreshRepositories, trackJob],
+  );
+
+  // Recover/check active job once when returning to a project still marked 'analyzing'
+  const activeRepo = repositories.find((r) => r.repo_id === activeRepoId) || null;
   useEffect(() => {
-    if (!userId || !activeJob || (activeJob.status !== 'queued' && activeJob.status !== 'running')) {
+    if (!userId || !activeRepo || activeRepo.status !== 'analyzing') {
       return;
     }
+    if (activeJob && activeJob.repo_id === activeRepo.repo_id) {
+      return;
+    }
+    const lastJobId = activeRepo.last_job_id;
+    if (!lastJobId) {
+      setJobError('Previous analysis job did not start cleanly. Retry analysis to run it again.');
+      return;
+    }
+    if (probedJobIdsRef.current.has(lastJobId)) {
+      return;
+    }
+    probedJobIdsRef.current.add(lastJobId);
+    let cancelled = false;
+    apiClient
+      .getJob(lastJobId)
+      .then((job) => {
+        if (cancelled) return;
+        if (job.status === 'failed') {
+          setJobError(job.error || 'Analysis failed or was interrupted by a server restart.');
+          void refreshRepositories();
+        } else if (job.status === 'completed') {
+          void refreshRepositories();
+        } else {
+          setActiveJob(job);
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 404) {
+          setJobError(
+            'The previous analysis job is unavailable (the server may have restarted). Retry analysis to run again.',
+          );
+        } else {
+          setJobError(
+            err instanceof Error ? err.message : 'Unable to check analysis job status.',
+          );
+        }
+        void refreshRepositories();
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [userId, activeRepo, activeJob, refreshRepositories]);
+
+  // Poll any active background job cleanly and terminate on 404, repeated failures, timeout, or completion
+  const activeJobId = activeJob?.job_id || '';
+  const activeJobStatus = activeJob?.status || '';
+  useEffect(() => {
+    if (!userId || !activeJobId || (activeJobStatus !== 'queued' && activeJobStatus !== 'running')) {
+      return;
+    }
+    let cancelled = false;
+    let inFlight = false;
+    let consecutiveErrors = 0;
+    const pollStartedAt = Date.now();
+    const MAX_CLIENT_POLL_MS = 6 * 60 * 1000;
+
     const timer = window.setInterval(async () => {
+      if (cancelled || inFlight) return;
+      if (Date.now() - pollStartedAt > MAX_CLIENT_POLL_MS) {
+        window.clearInterval(timer);
+        setActiveJob(null);
+        setJobError('Analysis timed out while waiting for server updates. Retry analysis to run again.');
+        void refreshRepositories();
+        return;
+      }
+
+      inFlight = true;
       try {
-        const updated = await apiClient.getJob(activeJob.job_id);
+        const updated = await apiClient.getJob(activeJobId);
+        if (cancelled) return;
+        consecutiveErrors = 0;
         setActiveJob(updated);
         if (updated.status === 'completed' || updated.status === 'failed') {
+          window.clearInterval(timer);
+          if (updated.status === 'failed') {
+            setJobError(updated.error || 'Repository analysis failed.');
+          }
           clearImpactCacheForRepo(updated.repo_id);
           await refreshRepositories();
         }
-      } catch {
-        // stop quietly if job deleted
+      } catch (err) {
+        if (cancelled) return;
+        consecutiveErrors += 1;
+        const isFatalHttp =
+          err instanceof ApiError && (err.status === 404 || err.status === 401 || err.status === 403);
+        if (isFatalHttp || consecutiveErrors >= 3) {
+          window.clearInterval(timer);
+          setActiveJob(null);
+          if (err instanceof ApiError && err.status === 404) {
+            setJobError(
+              'The analysis job is no longer available (the server may have restarted or run out of memory). Retry analysis to run again.',
+            );
+          } else {
+            setJobError(
+              err instanceof Error
+                ? `Lost connection while tracking analysis (${err.message}). Retry analysis when ready.`
+                : 'Lost connection while tracking analysis.',
+            );
+          }
+          void refreshRepositories();
+        }
+      } finally {
+        inFlight = false;
       }
     }, 800);
-    return () => window.clearInterval(timer);
-  }, [userId, activeJob, refreshRepositories, clearImpactCacheForRepo]);
 
-  const activeRepo = repositories.find((r) => r.repo_id === activeRepoId) || null;
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [userId, activeJobId, activeJobStatus, refreshRepositories, clearImpactCacheForRepo]);
+
   const effectiveLoadingRepos = loadingRepos || (Boolean(userId) && loadedForUserId !== userId);
 
   return (
@@ -341,10 +469,13 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         providerStatus,
         loadingRepos: effectiveLoadingRepos,
         repoError,
+        jobError,
         setActiveRepoId,
         refreshRepositories,
         refreshProviderStatus,
-        trackJob: setActiveJob,
+        trackJob,
+        clearJobError,
+        retryAnalysis,
         getImpactCache,
         saveImpactCache,
         updateImpactCacheUI,

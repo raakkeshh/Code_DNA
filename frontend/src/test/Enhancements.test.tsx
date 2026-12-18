@@ -461,4 +461,115 @@ describe('CodeDNA Module 15 Enhancements', () => {
     fireEvent.click(screen.getByRole('button', { name: 'New conversation' }));
     expect(screen.queryByText('How does auth work?')).not.toBeInTheDocument();
   });
+
+  it('stops polling immediately on HTTP 404 job and surfaces Retry Analysis & ephemeral recovery controls', async () => {
+    let jobPollCount = 0;
+    let retried = false;
+
+    const ANALYZING_REPO = {
+      ...MOCK_REPO,
+      status: 'analyzing' as const,
+      last_job_id: 'job-missing-404',
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/auth/me')) {
+        return new Response(JSON.stringify(MOCK_SESSION), { status: 200 });
+      }
+      if (url.includes('/api/jobs/job-missing-404')) {
+        jobPollCount += 1;
+        return new Response(JSON.stringify({ detail: "Analysis job 'job-missing-404' not found." }), {
+          status: 404,
+        });
+      }
+      if (url.includes('/api/repositories/repo-enh-1/analyze')) {
+        retried = true;
+        return new Response(
+          JSON.stringify({
+            job_id: 'job-new-1',
+            repo_id: 'repo-enh-1',
+            status: 'completed',
+            current_stage: 'ready',
+            progress_percent: 100,
+            stage_history: [],
+            created_at: '2026-12-18T00:00:00Z',
+            started_at: '2026-12-18T00:00:00Z',
+            finished_at: '2026-12-18T00:00:02Z',
+            error: null,
+            warnings: [],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/api/repositories/repo-enh-1/overview')) {
+        return new Response(
+          JSON.stringify({
+            repository: MOCK_REPO,
+            complexity_distribution: [],
+            component_breakdown: [],
+            top_hotspots: [],
+            recent_jobs: [],
+            warnings: [],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/api/repositories')) {
+        return new Response(
+          JSON.stringify({
+            repositories: [retried ? { ...MOCK_REPO, status: 'ready', artifacts_available: true } : ANALYZING_REPO],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    renderApp('/');
+    await waitFor(() => {
+      expect(screen.getByText(/Analysis interrupted for sample_app/i)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Retry Analysis' })).toBeInTheDocument();
+    });
+    // Ensure polling halted after single 404 check rather than looping
+    await new Promise((r) => setTimeout(r, 120));
+    expect(jobPollCount).toBe(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry Analysis' }));
+    await waitFor(() => {
+      expect(retried).toBe(true);
+    });
+  });
+
+  it('displays Restore & Reanalyze for wiped GitHub projects and lexical search mode indicator', async () => {
+    const WIPED_GH = {
+      ...MOCK_REPO,
+      source_type: 'github' as const,
+      url: 'https://github.com/octo/sample_app',
+      status: 'ready' as const,
+      artifacts_available: false,
+      recovery_action: 'reanalyze_github' as const,
+      stats: {
+        ...MOCK_REPO.stats,
+        search_mode: 'lexical_only',
+      },
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/auth/me')) {
+        return new Response(JSON.stringify(MOCK_SESSION), { status: 200 });
+      }
+      if (url.includes('/api/repositories')) {
+        return new Response(JSON.stringify({ repositories: [WIPED_GH] }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    renderApp('/');
+    await waitFor(() => {
+      expect(screen.getByText(/Local files cleared for sample_app/i)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Restore & Reanalyze/i })).toBeInTheDocument();
+    });
+  });
 });

@@ -279,6 +279,73 @@ def trigger_reanalysis(
     )
 
 
+@router.post("/repositories/{repo_id}/reupload", response_model=dict)
+async def reupload_project_archive(
+    repo_id: str,
+    request: Request,
+    file: UploadFile = File(...),
+    owner_id: str = Depends(get_current_user_id),
+    config: APIConfig = Depends(get_config),
+    store: RepositoryStore = Depends(get_store),
+    job_manager: AnalysisJobManager = Depends(get_job_manager),
+    rate_limiter: SlidingWindowRateLimiter = Depends(get_rate_limiter),
+) -> dict:
+    """Restore missing ephemeral ZIP files into an existing user-owned archive project and reanalyze."""
+    rate_limiter.check(request, bucket_prefix="ingest")
+    rec = store.get_repository(repo_id, owner_id)
+    if rec.source_type != "archive":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Archive re-upload is only supported for ZIP-uploaded projects.",
+        )
+    if rec.status == "deleting":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Project '{rec.name}' is being deleted.",
+        )
+
+    filename = file.filename or "upload.zip"
+    raw_bytes = await file.read(config.max_archive_bytes + 1)
+    if len(raw_bytes) > config.max_archive_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Uploaded ZIP exceeds {config.max_archive_bytes} byte limit.",
+        )
+
+    paths = store.project_paths(repo_id, owner_id)
+    source_dir = paths["repository"]
+    shutil.rmtree(source_dir, ignore_errors=True)
+    for sub in paths.values():
+        sub.mkdir(parents=True, exist_ok=True)
+
+    try:
+        extracted_count, extracted_bytes = safe_extract_archive(
+            raw_bytes,
+            filename,
+            source_dir,
+            max_archive_bytes=config.max_archive_bytes,
+            max_total_bytes=config.max_extract_bytes,
+            max_files=config.max_extract_files,
+            max_file_bytes=config.max_file_bytes,
+        )
+    except ArchiveValidationError as exc:
+        shutil.rmtree(source_dir, ignore_errors=True)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    rec.warnings = [f"Re-uploaded archive: extracted {extracted_count} file(s) ({extracted_bytes} bytes)."]
+    rec.error_message = None
+    store.save_repository(rec)
+    job = job_manager.submit_analysis(repo_id, owner_id, rebuild_index=True)
+    rec = store.get_repository(repo_id, owner_id)
+    return {
+        "repository": rec.model_dump(),
+        "job": job.model_dump(),
+    }
+
+
 @router.delete("/repositories/{repo_id}", response_model=DeleteRepositoryResponse)
 def delete_repository(
     repo_id: str,
