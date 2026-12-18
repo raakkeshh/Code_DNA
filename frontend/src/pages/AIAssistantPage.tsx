@@ -41,7 +41,11 @@ function formatFriendlyAssistantError(err: unknown): string {
   return 'Unable to connect to the assistant. Please try again.';
 }
 
-export function AIAssistantPage() {
+export function AIAssistantPage({
+  enableStreaming = false,
+}: {
+  enableStreaming?: boolean;
+} = {}) {
   const { activeRepoId, activeRepo, getChatCache, saveChatCache, clearChatCacheForRepo } =
     useWorkspace();
   const snapshotHash = activeRepo?.snapshot_hash || '';
@@ -186,6 +190,12 @@ export function AIAssistantPage() {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    let timedOut = false;
+    let stoppedByUser = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 90_000);
 
     setAsking(true);
     setStreamingQuestion(trimmed);
@@ -196,22 +206,21 @@ export function AIAssistantPage() {
     try {
       const sMode = activeRepo.stats?.search_mode;
       const isLexical = sMode === 'lexical_only' || sMode === 'lexical_fallback';
-      const res = await apiClient.streamAskAssistant(
-        reqRepoId,
-        {
-          question: trimmed,
-          search_mode: isLexical ? 'lexical' : 'hybrid',
-          use_history: true,
-        },
-        {
-          signal: controller.signal,
-          onChunk: (chunk) => {
-            if (mountedRef.current && activeScopeRef.current === reqScope) {
-              setStreamingAnswer((prev) => prev + chunk);
-            }
-          },
-        },
-      );
+      const askPayload = {
+        question: trimmed,
+        search_mode: (isLexical ? 'lexical' : 'hybrid') as 'lexical' | 'hybrid',
+        use_history: true,
+      };
+      const res = enableStreaming
+        ? await apiClient.streamAskAssistant(reqRepoId, askPayload, {
+            signal: controller.signal,
+            onChunk: (chunk) => {
+              if (mountedRef.current && activeScopeRef.current === reqScope) {
+                setStreamingAnswer((prev) => prev + chunk);
+              }
+            },
+          })
+        : await apiClient.askAssistant(reqRepoId, askPayload, controller.signal);
       const existing = getChatCache(reqRepoId, reqSnap);
       const nextHistory = [...(existing ? existing.history : latestStateRef.current.history), res];
       saveChatCache({
@@ -232,10 +241,15 @@ export function AIAssistantPage() {
         setStreamingAnswer('');
       }
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        return;
+      if ((err instanceof DOMException || err instanceof Error) && err.name === 'AbortError') {
+        if (!timedOut) {
+          stoppedByUser = true;
+          return;
+        }
       }
-      const message = formatFriendlyAssistantError(err);
+      const message = timedOut
+        ? 'Unable to connect to the assistant. Please try again.'
+        : formatFriendlyAssistantError(err);
       const existing = getChatCache(reqRepoId, reqSnap);
       saveChatCache({
         repoId: reqRepoId,
@@ -253,11 +267,14 @@ export function AIAssistantPage() {
         setStreamingAnswer('');
       }
     } finally {
+      window.clearTimeout(timeoutId);
       if (abortRef.current === controller) {
         abortRef.current = null;
       }
-      if (mountedRef.current && activeScopeRef.current === reqScope) {
+      if (stoppedByUser || mountedRef.current) {
         setAsking(false);
+        setStreamingQuestion('');
+        setStreamingAnswer('');
       }
     }
   };

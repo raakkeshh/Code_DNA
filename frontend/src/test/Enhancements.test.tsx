@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppRoutes } from '../App';
+import { MarkdownAnswer } from '../components/MarkdownAnswer';
 import { AuthProvider } from '../context/AuthContext';
 import { WorkspaceProvider } from '../context/WorkspaceContext';
 
@@ -573,56 +574,54 @@ describe('CodeDNA Module 15 Enhancements', () => {
     });
   });
 
-  it('streams formatted Markdown progressively, replaces draft with validated answer, and shows friendly errors', async () => {
+  it('defaults Ask CodeDNA to /ask JSON endpoint, clears loading on failure/stop, and renders full Markdown safely', async () => {
     let shouldFail = false;
+    const requestedPaths: string[] = [];
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes('/api/auth/me')) {
         return new Response(JSON.stringify(MOCK_SESSION), { status: 200 });
       }
-      if (url.includes('/api/repositories/repo-enh-1/ask/stream')) {
+      if (url.includes('/api/repositories/repo-enh-1/ask')) {
+        requestedPaths.push(url);
         if (shouldFail) {
           return new Response(JSON.stringify({ detail: 'The assistant is temporarily unavailable.' }), {
             status: 503,
             headers: { 'Content-Type': 'application/json' },
           });
         }
-        const ndjson =
-          JSON.stringify({ type: 'chunk', content: '<think>internal</think>### Auth Flow\n\n| File | Symbol |\n|---|---|\n| `auth.py` | `verify` |\n\n```python\ndef verify():\n' }) +
-          '\n' +
+        return new Response(
           JSON.stringify({
-            type: 'final',
-            response: {
-              status: 'success',
-              question: 'Explain verify',
-              detected_intent: 'code_explanation',
-              answer: '### Auth Flow\n\nValidation runs in **[E1]**.\n\n| File | Symbol |\n|---|---|\n| `auth.py` | `verify` |\n\n```python\ndef verify():\n    return True\n```',
-              citations: [
-                {
-                  evidence_id: 'E1',
-                  file_path: 'auth.py',
-                  qualified_name: 'auth.verify',
-                  start_line: 3,
-                  end_line: 9,
-                  claim_snippet: 'def verify():',
-                },
-              ],
-              relevant_files: ['auth.py'],
-              relevant_symbols: ['auth.verify'],
-              verified_findings: [],
-              recommendations: [],
-              evidence_sufficiency: 'sufficient',
-              available_sources: ['module2_ast'],
-              missing_sources: [],
-              evidence_items: [],
-              warnings: [],
-              limitations: [],
-              provider_metadata: { provider: 'openai_compatible', model_name: 'openai/gpt-oss-120b' },
-            },
-          }) +
-          '\n';
-        return new Response(ndjson, { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } });
+            status: 'success',
+            question: 'Explain verify',
+            detected_intent: 'code_explanation',
+            answer:
+              '<think>internal</think>### Auth Flow\n\nValidation runs in **[E1]** and partially cited [E3.\n\n| File | Symbol |\n|---|---|\n| `auth.py` | `verify` |\n\n```python\ndef verify():\n    return True\n```',
+            citations: [
+              {
+                evidence_id: 'E1',
+                file_path: 'auth.py',
+                qualified_name: 'auth.verify',
+                start_line: 3,
+                end_line: 9,
+                claim_snippet: 'def verify():',
+              },
+            ],
+            relevant_files: ['auth.py'],
+            relevant_symbols: ['auth.verify'],
+            verified_findings: [],
+            recommendations: [],
+            evidence_sufficiency: 'sufficient',
+            available_sources: ['module2_ast'],
+            missing_sources: [],
+            evidence_items: [],
+            warnings: [],
+            limitations: [],
+            provider_metadata: { provider: 'openai_compatible', model_name: 'openai/gpt-oss-120b' },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
       }
       if (url.includes('/api/repositories')) {
         return new Response(JSON.stringify({ repositories: [MOCK_REPO] }), { status: 200 });
@@ -637,12 +636,16 @@ describe('CodeDNA Module 15 Enhancements', () => {
 
     await waitFor(() => {
       expect(screen.getByText('Auth Flow')).toBeInTheDocument();
-      expect(screen.getByText((_, node) => node?.tagName === 'PRE' && (node.textContent || '').includes('return True'))).toBeInTheDocument();
+      expect(
+        screen.getByText((_, node) => node?.tagName === 'PRE' && (node.textContent || '').includes('return True')),
+      ).toBeInTheDocument();
       expect(screen.getAllByRole('link', { name: /auth\.py:3/i }).length).toBeGreaterThanOrEqual(1);
     });
+    expect(requestedPaths.some((p) => p.endsWith('/ask'))).toBe(true);
+    expect(requestedPaths.some((p) => p.endsWith('/ask/stream'))).toBe(false);
     expect(screen.queryByText('internal')).not.toBeInTheDocument();
 
-    // Friendly error when assistant returns 503
+    // Friendly error when assistant returns 503 + loading clears cleanly
     shouldFail = true;
     fireEvent.change(screen.getByPlaceholderText(/Ask a question about this repository/i), {
       target: { value: 'Trigger error' },
@@ -650,6 +653,91 @@ describe('CodeDNA Module 15 Enhancements', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send' }));
     await waitFor(() => {
       expect(screen.getByText('The assistant is temporarily unavailable.')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Send' })).toBeInTheDocument();
     });
+  });
+
+  it('never freezes across all successive prefixes, incomplete [E3 citations, tables, and long malformed Markdown', () => {
+    const richSample = [
+      '<think>hidden reasoning [E1]</think>',
+      '### Architecture Overview',
+      '',
+      'Model execution runs in **[E1]** and logs metrics [E3 without closing yet.',
+      '',
+      '| Component | Role | Status |',
+      '| --- | --- | --- |',
+      '| `trainer.py` | Orchestration [E1] | Active |',
+      '| `eval.py` | Validation [E2] | Pending |',
+      '',
+      '- First item with _italic_ and `inline_code`',
+      '1. Numbered step with link [docs](https://example.com/docs)',
+      '',
+      '> Blockquote mentioning **[E1]** cleanly',
+      '',
+      '```python',
+      'def run_epoch(step: int) -> bool:',
+      '    return step > 0',
+      '```',
+    ].join('\n');
+
+    const cits = [
+      {
+        evidence_id: 'E1',
+        file_path: 'trainer.py',
+        qualified_name: 'trainer.run_epoch',
+        start_line: 10,
+        end_line: 20,
+        claim_snippet: 'def run_epoch',
+      },
+      {
+        evidence_id: 'E2',
+        file_path: 'eval.py',
+        qualified_name: 'eval.score',
+        start_line: 5,
+        end_line: 12,
+        claim_snippet: 'def score',
+      },
+    ];
+
+    const started = performance.now();
+    const { rerender } = render(
+      <MemoryRouter>
+        <MarkdownAnswer content="" citations={cits} />
+      </MemoryRouter>,
+    );
+
+    // Every single character prefix (0..N) must parse and render cleanly without hanging
+    for (let k = 1; k <= richSample.length; k += 1) {
+      rerender(
+        <MemoryRouter>
+          <MarkdownAnswer content={richSample.slice(0, k)} citations={cits} />
+        </MemoryRouter>,
+      );
+    }
+
+    // Specific problematic partial/malformed inputs that triggered earlier table/citation hangs
+    const edgeCases = [
+      '[E',
+      '[E3',
+      'See details in **[E3',
+      '| Lone | Table | Row |',
+      '| Incomplete | Divider |\n| --- |',
+      '## ',
+      '###  \n| Cell |\n',
+      '[link](https://example.com/partial',
+      '```python\ndef broken():\n    x = "[E3"',
+      '[E3'.repeat(250) + ' **unclosed '.repeat(120) + '\n| unclosed | row |',
+    ];
+    for (const payload of edgeCases) {
+      rerender(
+        <MemoryRouter>
+          <MarkdownAnswer content={payload} citations={cits} />
+        </MemoryRouter>,
+      );
+    }
+    const elapsedMs = performance.now() - started;
+    expect(elapsedMs).toBeLessThan(10_000);
+    expect(screen.getAllByText(/unclosed/).length).toBeGreaterThan(0);
   });
 });

@@ -9,11 +9,30 @@ interface MarkdownAnswerProps {
 }
 
 function stripThinkingBlocks(raw: string): string {
-  // Remove completed <think>...</think> blocks and any trailing unclosed <think>... during streaming.
-  return (raw || '')
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .replace(/<think>[\s\S]*$/gi, '')
-    .trimStart();
+  // Linear string scan removes completed <think>...</think> blocks and any trailing unclosed <think>.
+  const text = raw || '';
+  const lower = text.toLowerCase();
+  const out: string[] = [];
+  let pos = 0;
+
+  while (pos < text.length) {
+    const start = lower.indexOf('<think>', pos);
+    if (start === -1) {
+      out.push(text.slice(pos));
+      break;
+    }
+    if (start > pos) {
+      out.push(text.slice(pos, start));
+    }
+    const end = lower.indexOf('</think>', start + 7);
+    if (end === -1) {
+      // Unclosed trailing <think> block during partial output
+      break;
+    }
+    pos = end + 8;
+  }
+
+  return out.join('').trimStart();
 }
 
 function isSafeExternalHref(url: string): boolean {
@@ -25,99 +44,215 @@ function isSafeExternalHref(url: string): boolean {
   }
 }
 
+function isWordChar(ch: string): boolean {
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95
+  );
+}
+
+/**
+ * Single-pass linear-time inline Markdown scanner.
+ * Guarantees forward cursor progress on every iteration and treats incomplete tokens
+ * (e.g. `[E3`, `**bold`, `[label](https://...`) safely as plain text.
+ */
 function renderInline(
   text: string,
   citationById: Map<string, EvidenceCitation>,
   keyPrefix: string,
   depth = 0,
 ): React.ReactNode[] {
-  const tokenRe =
-    /(\*\*[^*]+\*\*|(?<![\w])_[^_\n]+_(?![\w])|\*[^*\n]+\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^\s)]+\)|\[E\d+\])/g;
+  if (!text) return [];
   const parts: React.ReactNode[] = [];
-  let lastIdx = 0;
-  let match: RegExpExecArray | null;
+  const len = text.length;
+  let pos = 0;
+  let plainStart = 0;
   let partIdx = 0;
 
-  while ((match = tokenRe.exec(text)) !== null) {
-    if (match.index > lastIdx) {
-      parts.push(text.slice(lastIdx, match.index));
+  const flushPlain = (endIdx: number) => {
+    if (endIdx > plainStart) {
+      parts.push(text.slice(plainStart, endIdx));
     }
-    const tok = match[0];
-    const k = `${keyPrefix}-${partIdx++}`;
-    if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
-      const inner = tok.slice(2, -2);
-      parts.push(
-        <strong key={k} className="font-semibold text-ink">
-          {depth < 2 ? renderInline(inner, citationById, `${k}-b`, depth + 1) : inner}
-        </strong>,
-      );
-    } else if (
-      ((tok.startsWith('*') && tok.endsWith('*')) || (tok.startsWith('_') && tok.endsWith('_'))) &&
-      tok.length > 2
-    ) {
-      const inner = tok.slice(1, -1);
-      parts.push(
-        <em key={k} className="italic">
-          {depth < 2 ? renderInline(inner, citationById, `${k}-i`, depth + 1) : inner}
-        </em>,
-      );
-    } else if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
-      parts.push(
-        <code
-          key={k}
-          className="rounded border border-border bg-canvas px-1.5 py-0.5 font-mono text-[12px] text-ink"
-        >
-          {tok.slice(1, -1)}
-        </code>,
-      );
-    } else if (tok.startsWith('[') && tok.includes('](') && tok.endsWith(')')) {
-      const linkMatch = tok.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
-      if (linkMatch && isSafeExternalHref(linkMatch[2])) {
+  };
+
+  while (pos < len) {
+    const startPos = pos;
+    const ch = text[pos];
+
+    // 1. Inline code: `code` (same line, non-empty)
+    if (ch === '`') {
+      const nl = text.indexOf('\n', pos + 1);
+      const close = text.indexOf('`', pos + 1);
+      if (close !== -1 && (nl === -1 || close < nl) && close > pos + 1) {
+        flushPlain(pos);
         parts.push(
-          <a
-            key={k}
-            href={linkMatch[2]}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-accent underline underline-offset-2 hover:text-accent-hover"
+          <code
+            key={`${keyPrefix}-${partIdx++}`}
+            className="rounded border border-border bg-canvas px-1.5 py-0.5 font-mono text-[12px] text-ink"
           >
-            {linkMatch[1]}
-          </a>,
+            {text.slice(pos + 1, close)}
+          </code>,
         );
-      } else {
-        parts.push(tok);
+        pos = close + 1;
+        plainStart = pos;
+        continue;
       }
-    } else if (tok.startsWith('[E') && tok.endsWith(']')) {
-      const id = tok.slice(1, -1);
-      const cit = citationById.get(id);
-      if (cit && cit.file_path) {
-        parts.push(
-          <Link
-            key={k}
-            to={`/explorer?file=${encodeURIComponent(cit.file_path)}&line=${cit.start_line || 1}`}
-            title={`${cit.file_path}:L${cit.start_line}`}
-            className="mx-0.5 inline-flex items-center rounded border border-border bg-subtle px-1.5 py-0.5 font-mono text-[11px] font-medium text-accent hover:border-accent"
-          >
-            {cit.file_path.split('/').pop()}:{cit.start_line}
-          </Link>,
-        );
-      } else {
-        parts.push(
-          <span
-            key={k}
-            className="mx-0.5 inline-flex items-center rounded border border-border bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-muted"
-          >
-            {id}
-          </span>,
-        );
-      }
+      pos += 1;
+      continue;
     }
-    lastIdx = match.index + tok.length;
+
+    // 2. Bold (**...**) or italic (*...*)
+    if (ch === '*') {
+      if (pos + 1 < len && text[pos + 1] === '*') {
+        const nl = text.indexOf('\n', pos + 2);
+        const close = text.indexOf('**', pos + 2);
+        if (close !== -1 && (nl === -1 || close < nl) && close > pos + 2) {
+          flushPlain(pos);
+          const inner = text.slice(pos + 2, close);
+          const k = `${keyPrefix}-${partIdx++}`;
+          parts.push(
+            <strong key={k} className="font-semibold text-ink">
+              {depth < 2 ? renderInline(inner, citationById, `${k}-b`, depth + 1) : inner}
+            </strong>,
+          );
+          pos = close + 2;
+          plainStart = pos;
+          continue;
+        }
+        // Incomplete `**` -> emit as plain text cleanly
+        pos += 2;
+        continue;
+      }
+
+      const nl = text.indexOf('\n', pos + 1);
+      const close = text.indexOf('*', pos + 1);
+      if (close !== -1 && (nl === -1 || close < nl) && close > pos + 1) {
+        flushPlain(pos);
+        const inner = text.slice(pos + 1, close);
+        const k = `${keyPrefix}-${partIdx++}`;
+        parts.push(
+          <em key={k} className="italic">
+            {depth < 2 ? renderInline(inner, citationById, `${k}-i`, depth + 1) : inner}
+          </em>,
+        );
+        pos = close + 1;
+        plainStart = pos;
+        continue;
+      }
+      pos += 1;
+      continue;
+    }
+
+    // 3. Underscore italic (_..._) respecting identifier word boundaries
+    if (ch === '_' && (pos === 0 || !isWordChar(text[pos - 1]))) {
+      const nl = text.indexOf('\n', pos + 1);
+      const limit = nl === -1 ? len : nl;
+      let close = text.indexOf('_', pos + 1);
+      while (close !== -1 && close < limit) {
+        const afterChar = close + 1 < len ? text[close + 1] : '';
+        if (close > pos + 1 && !isWordChar(afterChar)) {
+          break;
+        }
+        close = text.indexOf('_', close + 1);
+      }
+      if (close !== -1 && close < limit && close > pos + 1) {
+        flushPlain(pos);
+        const inner = text.slice(pos + 1, close);
+        const k = `${keyPrefix}-${partIdx++}`;
+        parts.push(
+          <em key={k} className="italic">
+            {depth < 2 ? renderInline(inner, citationById, `${k}-u`, depth + 1) : inner}
+          </em>,
+        );
+        pos = close + 1;
+        plainStart = pos;
+        continue;
+      }
+      pos += 1;
+      continue;
+    }
+
+    // 4. Evidence citations [E1] or safe external links [label](https://...)
+    if (ch === '[') {
+      const nl = text.indexOf('\n', pos + 1);
+      const closeBracket = text.indexOf(']', pos + 1);
+      if (closeBracket !== -1 && (nl === -1 || closeBracket < nl)) {
+        const bracketInner = text.slice(pos + 1, closeBracket);
+
+        // Exact completed citation token `[E<digits>]`
+        if (/^E\d+$/.test(bracketInner)) {
+          flushPlain(pos);
+          const k = `${keyPrefix}-${partIdx++}`;
+          const cit = citationById.get(bracketInner);
+          if (cit && cit.file_path) {
+            parts.push(
+              <Link
+                key={k}
+                to={`/explorer?file=${encodeURIComponent(cit.file_path)}&line=${cit.start_line || 1}`}
+                title={`${cit.file_path}:L${cit.start_line}`}
+                className="mx-0.5 inline-flex items-center rounded border border-border bg-subtle px-1.5 py-0.5 font-mono text-[11px] font-medium text-accent hover:border-accent"
+              >
+                {cit.file_path.split('/').pop()}:{cit.start_line}
+              </Link>,
+            );
+          } else {
+            parts.push(
+              <span
+                key={k}
+                className="mx-0.5 inline-flex items-center rounded border border-border bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-muted"
+              >
+                {bracketInner}
+              </span>,
+            );
+          }
+          pos = closeBracket + 1;
+          plainStart = pos;
+          continue;
+        }
+
+        // Completed Markdown link `[label](https://...)`
+        if (closeBracket + 1 < len && text[closeBracket + 1] === '(' && bracketInner.length > 0) {
+          const closeParen = text.indexOf(')', closeBracket + 2);
+          if (closeParen !== -1 && (nl === -1 || closeParen < nl)) {
+            const href = text.slice(closeBracket + 2, closeParen).trim();
+            if (!/\s/.test(href) && isSafeExternalHref(href)) {
+              flushPlain(pos);
+              parts.push(
+                <a
+                  key={`${keyPrefix}-${partIdx++}`}
+                  href={href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-accent underline underline-offset-2 hover:text-accent-hover"
+                >
+                  {bracketInner}
+                </a>,
+              );
+              pos = closeParen + 1;
+              plainStart = pos;
+              continue;
+            }
+          }
+        }
+      }
+      // Incomplete `[E3`, `[label](https://...`, or plain `[` -> leave as plain text
+      pos += 1;
+      continue;
+    }
+
+    // Advance straight to next potential marker character in one indexOf jump where possible
+    pos += 1;
+    // Defensive invariant
+    if (pos <= startPos) {
+      pos = startPos + 1;
+    }
   }
 
-  if (lastIdx < text.length) {
-    parts.push(text.slice(lastIdx));
-  }
+  flushPlain(len);
   return parts;
 }
 
@@ -129,29 +264,33 @@ interface MarkdownSegment {
 
 function splitCodeSegments(raw: string): MarkdownSegment[] {
   const segments: MarkdownSegment[] = [];
-  const fenceRe = /```([a-zA-Z0-9_+-]*)[ \t]*\r?\n?/g;
   let pos = 0;
 
   while (pos < raw.length) {
-    fenceRe.lastIndex = pos;
-    const open = fenceRe.exec(raw);
-    if (!open) {
+    const startPos = pos;
+    const openIdx = raw.indexOf('```', pos);
+    if (openIdx === -1) {
       segments.push({ kind: 'text', content: raw.slice(pos) });
       break;
     }
-    if (open.index > pos) {
-      segments.push({ kind: 'text', content: raw.slice(pos, open.index) });
+    if (openIdx > pos) {
+      segments.push({ kind: 'text', content: raw.slice(pos, openIdx) });
     }
-    const lang = (open[1] || '').trim().toLowerCase();
-    const codeStart = open.index + open[0].length;
+    const afterTicks = openIdx + 3;
+    const nlIdx = raw.indexOf('\n', afterTicks);
+    const firstLine = (nlIdx === -1 ? raw.slice(afterTicks) : raw.slice(afterTicks, nlIdx)).replace(/\r$/, '');
+    const validLang = /^[a-zA-Z0-9_+-]{0,30}$/.test(firstLine.trim());
+    const lang = validLang ? firstLine.trim().toLowerCase() : '';
+    const codeStart =
+      nlIdx !== -1 && validLang ? nlIdx + 1 : afterTicks;
+
     const closeIdx = raw.indexOf('```', codeStart);
     if (closeIdx === -1) {
-      // Unclosed trailing fence while streaming
       segments.push({ kind: 'code', content: raw.slice(codeStart), lang });
       break;
     }
     segments.push({ kind: 'code', content: raw.slice(codeStart, closeIdx), lang });
-    pos = closeIdx + 3;
+    pos = Math.max(startPos + 1, closeIdx + 3);
   }
 
   return segments;
@@ -159,11 +298,18 @@ function splitCodeSegments(raw: string): MarkdownSegment[] {
 
 function isTableRow(line: string): boolean {
   const trimmed = line.trim();
-  return trimmed.startsWith('|') && trimmed.endsWith('|') && trimmed.includes('|');
+  return trimmed.startsWith('|') && trimmed.endsWith('|') && trimmed.length >= 2;
 }
 
 function isTableDivider(line: string): boolean {
-  return /^\|[\s:-]+(\|[\s:-]+)+\|?$/.test(line.trim());
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('|')) return false;
+  const cells = trimmed
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((c) => c.trim());
+  return cells.length >= 2 && cells.every((c) => /^:?-+:?$/.test(c));
 }
 
 function splitTableCells(line: string): string[] {
@@ -216,8 +362,8 @@ export function MarkdownAnswer({ content, citations = [] }: MarkdownAnswerProps)
         let i = 0;
 
         while (i < rawLines.length) {
-          const line = rawLines[i];
-          const trimmed = line.trim();
+          const loopStartI = i;
+          const trimmed = rawLines[i].trim();
 
           if (!trimmed) {
             i += 1;
@@ -267,12 +413,13 @@ export function MarkdownAnswer({ content, citations = [] }: MarkdownAnswerProps)
             continue;
           }
 
-          // Markdown Table
-          if (
-            isTableRow(trimmed) &&
-            i + 1 < rawLines.length &&
-            isTableDivider(rawLines[i + 1])
-          ) {
+          // Markdown Table (complete header + divider)
+          const startsCompleteTable = (idx: number) =>
+            idx + 1 < rawLines.length &&
+            isTableRow(rawLines[idx]) &&
+            isTableDivider(rawLines[idx + 1]);
+
+          if (startsCompleteTable(i)) {
             const headers = splitTableCells(trimmed);
             i += 2;
             const rows: string[][] = [];
@@ -343,26 +490,32 @@ export function MarkdownAnswer({ content, citations = [] }: MarkdownAnswerProps)
             continue;
           }
 
-          // Paragraph (group consecutive plain lines)
-          const paraLines: string[] = [];
+          // Paragraph: always consume at least the current line so progress is strictly guaranteed
+          // even on incomplete table rows (`| col |`), incomplete headings, etc.
+          const paraLines: string[] = [trimmed];
+          i += 1;
           while (
             i < rawLines.length &&
             rawLines[i].trim() &&
-            !/^(#{1,4})\s+/.test(rawLines[i].trim()) &&
+            !/^(#{1,4})\s+.+$/.test(rawLines[i].trim()) &&
             !/^[-*]\s+/.test(rawLines[i].trim()) &&
             !/^\d+\.\s+/.test(rawLines[i].trim()) &&
             !/^([-*_])\1{2,}$/.test(rawLines[i].trim()) &&
             !rawLines[i].trim().startsWith('>') &&
-            !isTableRow(rawLines[i])
+            !startsCompleteTable(i)
           ) {
             paraLines.push(rawLines[i].trim());
             i += 1;
           }
           blocks.push(
-            <p key={`p-${segIdx}-${i}`}>
-              {renderInline(paraLines.join(' '), citationById, `p-${segIdx}-${i}`)}
+            <p key={`p-${segIdx}-${loopStartI}`}>
+              {renderInline(paraLines.join(' '), citationById, `p-${segIdx}-${loopStartI}`)}
             </p>,
           );
+
+          if (i <= loopStartI) {
+            i = loopStartI + 1;
+          }
         }
 
         return <React.Fragment key={`seg-${segIdx}`}>{blocks}</React.Fragment>;
