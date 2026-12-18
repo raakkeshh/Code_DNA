@@ -420,3 +420,77 @@ def test_legacy_project_is_unowned_until_deliberate_cli_migration(tmp_path) -> N
         assert len(repos) == 1
         assert repos[0]["repo_id"] == "legacy-demo"
         assert repos[0]["owner_id"] == reg["user"]["user_id"]
+
+
+def test_unified_spa_serving_and_production_samesite_lax_cookies(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dist_dir = tmp_path / "frontend_dist"
+    (dist_dir / "assets").mkdir(parents=True)
+    (dist_dir / "index.html").write_text("<html><body>CodeDNA SPA</body></html>", encoding="utf-8")
+    (dist_dir / "favicon.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'></svg>", encoding="utf-8")
+    (dist_dir / "assets" / "app.js").write_text("console.log('codedna');", encoding="utf-8")
+
+    # Verify ENVIRONMENT=production defaults to Secure + SameSite=lax + single concurrent job
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.delenv("COOKIE_SECURE", raising=False)
+    monkeypatch.delenv("COOKIE_SAMESITE", raising=False)
+    monkeypatch.delenv("CODEDNA_MAX_CONCURRENT_JOBS", raising=False)
+    monkeypatch.setenv("FRONTEND_DIST_DIR", str(dist_dir))
+    monkeypatch.setenv("STORAGE_ROOT", str(tmp_path / "data"))
+    prod_cfg = APIConfig.from_env(dotenv_path=tmp_path / "nonexistent.env")
+    assert prod_cfg.cookie_secure is True
+    assert prod_cfg.cookie_samesite == "lax"
+    assert prod_cfg.max_concurrent_jobs == 1
+    assert prod_cfg.frontend_dist_dir == dist_dir.resolve()
+
+    app = create_app(prod_cfg, embedder=_AuthTestEmbedder(), mongo_client=mongomock.MongoClient())
+
+    # HTTPS base_url ensures Secure cookies are stored and re-sent over same origin
+    with TestClient(app, base_url="https://codedna.onrender.com") as client:
+        # 1. API health, readiness, OpenAPI, Swagger UI, and JSON 404 remain unaffected
+        assert client.get("/api/health").json()["status"] == "ok"
+        assert client.get("/api/ready").json()["database_connected"] is True
+        assert client.get("/openapi.json").status_code == 200
+        assert "swagger-ui" in client.get("/docs").text.lower()
+        api_404 = client.get("/api/does-not-exist")
+        assert api_404.status_code == 404
+        assert api_404.json()["detail"] == "Not Found"
+
+        # 2. SPA entry, React Router deep-link refreshes, assets, and favicon work cleanly
+        for route in ("/", "/login", "/signup", "/repositories", "/impact", "/explorer", "/assistant"):
+            res = client.get(route)
+            assert res.status_code == 200
+            assert "CodeDNA SPA" in res.text
+
+        fav = client.get("/favicon.svg")
+        assert fav.status_code == 200
+        assert "<svg" in fav.text
+
+        js = client.get("/assets/app.js")
+        assert js.status_code == 200
+        assert "codedna" in js.text
+
+        # Path traversal stays confined inside frontend_dist
+        trav = client.get("/../../etc/passwd")
+        assert "root:" not in trav.text
+
+        # 3. Registration/login issues Secure + HttpOnly + SameSite=lax cookies and preserves session
+        reg = client.post(
+            "/api/auth/register",
+            json={"name": "Prod User", "email": "prod@example.com", "password": "ProdPassword123!"},
+        )
+        assert reg.status_code == 201
+        set_cookies = reg.headers.get_list("set-cookie")
+        session_cookie = next(c for c in set_cookies if c.startswith("codedna_session="))
+        csrf_cookie = next(c for c in set_cookies if c.startswith("codedna_csrf="))
+        assert "httponly" in session_cookie.lower()
+        assert "secure" in session_cookie.lower()
+        assert "samesite=lax" in session_cookie.lower()
+        assert "samesite=lax" in csrf_cookie.lower()
+
+        # Subsequent protected requests succeed with same-origin cookie
+        me = client.get("/api/auth/me")
+        assert me.status_code == 200
+        assert me.json()["user"]["email"] == "prod@example.com"
+        assert client.get("/api/repositories").status_code == 200

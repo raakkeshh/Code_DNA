@@ -1,5 +1,7 @@
 # CodeDNA Deployment & Operations Guide
 
+> **Note:** For cloud deployment on Render, use the unified single-container setup in [DEPLOYMENT_GUIDE.md](file:///c:/Users/reddy/OneDrive/Desktop/CodeDNA/docs/DEPLOYMENT_GUIDE.md) and root [Dockerfile](file:///c:/Users/reddy/OneDrive/Desktop/CodeDNA/Dockerfile) / [render.yaml](file:///c:/Users/reddy/OneDrive/Desktop/CodeDNA/render.yaml).
+
 ## 1. Local Development (Windows PowerShell)
 
 ### Backend Setup & Launch

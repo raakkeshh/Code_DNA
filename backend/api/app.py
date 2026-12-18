@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from api.config import APIConfig
 from api.database import MongoDatabaseManager
@@ -75,7 +78,44 @@ def create_app(
     app.include_router(analysis.router, prefix="/api")
     app.include_router(intelligence.router, prefix="/api")
 
+    _mount_frontend_spa(app, cfg.frontend_dist_dir)
+
     return app
+
+
+def _mount_frontend_spa(app: FastAPI, dist_dir: Path | None) -> None:
+    """Serve compiled React frontend assets and SPA routes under the same origin."""
+    if dist_dir is None:
+        return
+    dist_resolved = dist_dir.resolve()
+    index_file = dist_resolved / "index.html"
+    if not index_file.is_file():
+        return
+
+    assets_dir = dist_resolved / "assets"
+    if assets_dir.is_dir():
+        app.mount(
+            "/assets",
+            StaticFiles(directory=str(assets_dir)),
+            name="frontend-assets",
+        )
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa(full_path: str):
+        clean = full_path.lstrip("/")
+        first_segment = clean.split("/", 1)[0]
+        if first_segment in ("api", "docs", "redoc", "openapi.json"):
+            raise HTTPException(status_code=404, detail="Not Found")
+
+        if clean:
+            candidate = (dist_resolved / clean).resolve()
+            if candidate.is_relative_to(dist_resolved) and candidate.is_file():
+                return FileResponse(candidate)
+
+        return FileResponse(
+            index_file,
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
 
 
 app = create_app()

@@ -50,6 +50,7 @@ class APIConfig:
         ]
     )
     frontend_url: str = "http://localhost:5173"
+    frontend_dist_dir: Path | None = None
     environment: str = "development"
     mongodb_uri: str = "mongodb://127.0.0.1:27017"
     mongodb_database: str = "codedna"
@@ -102,7 +103,9 @@ class APIConfig:
         env_mode = (_get("ENVIRONMENT", "CODEDNA_ENV") or "development").strip().lower()
         is_prod = env_mode == "production"
 
-        frontend_url = (_get("FRONTEND_URL") or "http://localhost:5173").strip().rstrip("/")
+        frontend_url = (
+            _get("FRONTEND_URL", "RENDER_EXTERNAL_URL") or "http://localhost:5173"
+        ).strip().rstrip("/")
         cors_list = _parse_csv(
             _get("CORS_ALLOWED_ORIGINS", "CODEDNA_CORS_ORIGINS"),
             (
@@ -117,10 +120,23 @@ class APIConfig:
         if frontend_url and frontend_url not in cors_list and frontend_url.startswith(("http://", "https://")):
             cors_list.append(frontend_url)
 
+        dist_raw = (_get("FRONTEND_DIST_DIR", "CODEDNA_FRONTEND_DIST_DIR") or "").strip()
+        if dist_raw:
+            frontend_dist_dir: Path | None = Path(dist_raw).resolve()
+        else:
+            docker_dist = Path(__file__).resolve().parent.parent / "frontend_dist"
+            repo_dist = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
+            if (docker_dist / "index.html").is_file():
+                frontend_dist_dir = docker_dist
+            elif is_prod and (repo_dist / "index.html").is_file():
+                frontend_dist_dir = repo_dist
+            else:
+                frontend_dist_dir = None
+
         cookie_secure = _parse_bool(_get("COOKIE_SECURE"), is_prod)
-        raw_samesite = (_get("COOKIE_SAMESITE") or ("none" if cookie_secure else "lax")).strip().lower()
+        raw_samesite = (_get("COOKIE_SAMESITE") or "lax").strip().lower()
         if raw_samesite not in ("lax", "strict", "none"):
-            raw_samesite = "none" if cookie_secure else "lax"
+            raw_samesite = "lax"
 
         session_secret = (_get("SESSION_SECRET", "CODEDNA_SESSION_SECRET") or "").strip()
         if not session_secret:
@@ -152,6 +168,7 @@ class APIConfig:
             storage_dir=storage_path,
             cors_origins=cors_list,
             frontend_url=frontend_url,
+            frontend_dist_dir=frontend_dist_dir,
             environment=env_mode,
             mongodb_uri=(_get("MONGODB_URI", "CODEDNA_MONGODB_URI") or "mongodb://127.0.0.1:27017").strip(),
             mongodb_database=(_get("MONGODB_DATABASE", "CODEDNA_MONGODB_DATABASE") or "codedna").strip(),
@@ -170,7 +187,9 @@ class APIConfig:
                 _get("MAX_ARCHIVE_FILE_COUNT", "CODEDNA_MAX_EXTRACT_FILES"), 5_000
             ),
             max_file_bytes=_parse_int(_get("CODEDNA_MAX_FILE_BYTES"), 1 * 1024 * 1024),
-            max_concurrent_jobs=_parse_int(_get("CODEDNA_MAX_CONCURRENT_JOBS"), 2),
+            max_concurrent_jobs=_parse_int(
+                _get("CODEDNA_MAX_CONCURRENT_JOBS"), 1 if is_prod else 2
+            ),
             job_timeout_seconds=_parse_int(_get("CODEDNA_JOB_TIMEOUT_SECONDS"), 300),
             rate_limit_expensive_per_min=_parse_int(
                 _get("CODEDNA_RATE_LIMIT_EXPENSIVE_PER_MIN"), 30

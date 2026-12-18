@@ -1,37 +1,36 @@
 services:
   - type: web
-    name: codedna-api
+    name: codedna
     runtime: docker
-    rootDir: backend
+    plan: free
     dockerfilePath: ./Dockerfile
-    healthCheckPath: /api/ready
-    disk:
-      name: codedna-data
-      mountPath: /app/data
-      sizeGB: 10
+    healthCheckPath: /api/health
     envVars:
       - key: ENVIRONMENT
         value: production
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_SAMESITE
+        value: lax
+      - key: FRONTEND_DIST_DIR
+        value: /app/frontend_dist
+      # Note: Render Free instances use ephemeral container disk (/app/data).
+      # Accounts, sessions, and project records persist in MongoDB Atlas.
+      # Upgrade to a paid Render plan to attach a persistent disk at /app/data.
       - key: STORAGE_ROOT
         value: /app/data
       - key: HF_HOME
-        value: /app/data/hf_cache
+        value: /app/hf_cache
       - key: MONGODB_URI
         sync: false
       - key: MONGODB_DATABASE
         value: codedna
       - key: SESSION_SECRET
-        sync: false
+        generateValue: true
       - key: SESSION_TTL_HOURS
         value: "168"
-      - key: COOKIE_SECURE
-        value: "true"
-      - key: COOKIE_SAMESITE
-        value: lax
-      - key: FRONTEND_URL
-        sync: false
-      - key: CORS_ALLOWED_ORIGINS
-        sync: false
+      - key: CODEDNA_MAX_CONCURRENT_JOBS
+        value: "1"
       - key: CODEDNA_DEFAULT_LLM_PROVIDER
         value: retrieval_only
       - key: CODEDNA_ENFORCE_SERVER_LLM
@@ -42,7 +41,7 @@ services:
         value: https://api.groq.com/openai/v1
       - key: CODEDNA_LLM_MODEL
         value: openai/gpt-oss-120b
-      - key: CODEDNA_API_TOKEN
-        sync: false
       - key: CODEDNA_LLM_API_KEY
+        sync: false
+      - key: CODEDNA_API_TOKEN
         sync: false
